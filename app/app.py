@@ -1,82 +1,32 @@
 from flask import Flask, request, jsonify, render_template
-import pickle
 import os
 import math
-import hashlib
-import json
-from index_store import resolve_index, read_metadata
-from nearby import NearbyIndex
+from index_store import resolve_index, database_path
+from rail_store import RailStore, RailStations
 from geocoding import Geocoder
-from stations import StationIndex
 from connection import ConnectionPlanner
-from station_map import StationMap
 from urllib.error import HTTPError, URLError
 from diagnostics import configure_logging, record_diagnostic
 
 DATA_DIR = os.environ.get('RAIL_DATA_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data'))
-DATA_DIR = str(resolve_index(DATA_DIR))
-BUILD_INFO = read_metadata(DATA_DIR)
-BUILD_INFO['revision'] = os.environ.get('RAIL_REVISION', 'local')
-NODE_TO_WAYS_PATH = os.path.join(DATA_DIR, 'node_to_ways.pkl')
-WAY_TO_NODES_PATH = os.path.join(DATA_DIR, 'way_to_nodes.pkl')
-NODE_COORDS_PATH = os.path.join(DATA_DIR, 'node_coords.pkl')
-WAY_TO_META_PATH = os.path.join(DATA_DIR, 'way_to_meta.pkl')
-
-# 加载索引
-with open(NODE_TO_WAYS_PATH, 'rb') as f:
-    node_to_ways = pickle.load(f)
-with open(WAY_TO_NODES_PATH, 'rb') as f:
-    way_to_nodes = pickle.load(f)
-with open(NODE_COORDS_PATH, 'rb') as f:
-    node_coords = pickle.load(f)
-with open(WAY_TO_META_PATH, 'rb') as f:
-    way_to_meta = pickle.load(f)
-
-# 索引只保留轨道节点，使用其实际覆盖范围初始化地图。
-map_bounds = None
-if node_coords:
-    map_bounds = [
-        [min(p[0] for p in node_coords.values()), min(p[1] for p in node_coords.values())],
-        [max(p[0] for p in node_coords.values()), max(p[1] for p in node_coords.values())],
-    ]
-
-app = Flask(__name__)
-log_path = configure_logging(app, os.environ.get('RAIL_LOG_DIR', os.path.join(DATA_DIR, 'logs')))
-
-
-relations_path = os.path.join(DATA_DIR, 'relations.pkl')
-relations_available = os.path.isfile(relations_path)
-relations = {}
-if relations_available:
-    with open(relations_path, 'rb') as f:
-        relations = pickle.load(f)
-nearby_index = NearbyIndex(way_to_nodes, node_coords, way_to_meta, relations)
+DB_PATH = database_path(resolve_index(DATA_DIR))
+store = RailStore(DB_PATH)
+BUILD_INFO = dict(store.info, revision=os.environ.get('RAIL_REVISION', 'local'))
+DATASET_VERSION = BUILD_INFO['dataset_version']
+map_bounds = BUILD_INFO['map_bounds']
+node_to_ways, way_to_nodes = store.node_ways, store.ways
+node_coords, way_to_meta = store.coords, store.metadata
+relations, nearby_index = store.relations, store.nearby
+station_index = RailStations(store)
 geocoder = Geocoder()
 
-
-station_index = None
-station_map = None
-station_path = os.path.join(DATA_DIR, 'stations.pkl')
-if os.path.isfile(station_path):
-    with open(station_path, 'rb') as station_file:
-        station_index = StationIndex(pickle.load(station_file), way_to_nodes)
-        station_map = StationMap(station_index.features, relations)
-
+app = Flask(__name__)
+log_path = configure_logging(app, os.environ.get('RAIL_LOG_DIR', str(DB_PATH.parent / 'logs')))
 app.logger.info('startup', extra={'event_data': {
-    'event': 'startup', 'data_dir': DATA_DIR, 'log_path': str(log_path),
-    'way_count': len(way_to_nodes), 'node_count': len(node_coords),
-    'relation_count': len(relations), 'map_bounds': map_bounds,
-    'index_files': {name: {'bytes': os.path.getsize(os.path.join(DATA_DIR, name)),
-                           'modified': os.path.getmtime(os.path.join(DATA_DIR, name))}
-                    for name in os.listdir(DATA_DIR) if name.endswith('.pkl')}
+    'event': 'startup', 'database': str(DB_PATH), 'log_path': str(log_path),
+    'counts': store.info['counts'], 'map_bounds': map_bounds,
+    'bytes': DB_PATH.stat().st_size, 'dataset_version': DATASET_VERSION
 }})
-
-
-# 绑定已加载索引的版本；重建任一索引都会使旧页面的计算请求失效。
-index_signature = [(name, os.stat(os.path.join(DATA_DIR, name)).st_size,
-                    os.stat(os.path.join(DATA_DIR, name)).st_mtime_ns)
-                   for name in sorted(os.listdir(DATA_DIR)) if name.endswith('.pkl')]
-DATASET_VERSION = hashlib.sha256(json.dumps(index_signature).encode()).hexdigest()
 
 
 @app.before_request
@@ -172,9 +122,7 @@ def visible_stations():
         return jsonify(error='无效的地图范围。'), 400
     if zoom < 16:
         return jsonify(stations=[], truncated=False)
-    if station_map is None:
-        return jsonify(error='请先生成本地站点索引。'), 503
-    return jsonify(station_map.query(south, west, north, east))
+    return jsonify(store.visible(south, west, north, east))
 
 
 @app.post('/stations/nearby')
@@ -196,8 +144,6 @@ def endpoint_stations():
             validated.append((point, ids))
     except (KeyError, TypeError, ValueError):
         return jsonify(error='请提供有效的轨迹端点及已选轨道。'), 400
-    if station_index is None:
-        return jsonify(error='尚未生成本地站点索引，请重新解析 PBF 或手动填写站名。'), 503
     return jsonify(stations=[station_index.query(point, ids) for point, ids in validated])
 
 
@@ -213,7 +159,7 @@ def nearby_elements():
     except (KeyError, ValueError, TypeError):
         return jsonify(error='请提供有效经纬度及10至500米的查询半径。'), 400
     result = nearby_index.query(lat, lon, radius)
-    result['relations_available'] = relations_available
+    result['relations_available'] = True
     return jsonify(result)
 
 

@@ -4,19 +4,21 @@ import argparse
 import json
 import os
 from pathlib import Path
-import pickle
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from xml.etree import ElementTree
 
 if __package__:
-    from .index_store import INDEX_FORMAT, read_metadata, resolve_index
-    from .routing import Network, QueryError, lines, load, search, stations
+    from .index_store import database_path, read_metadata, resolve_index, validate_index
+    from .routing import Network, QueryError, search
+    from .rail_store import RailStore
     from .stations import distance
 else:
-    from index_store import INDEX_FORMAT, read_metadata, resolve_index
-    from routing import Network, QueryError, lines, load, search, stations
+    from index_store import database_path, read_metadata, resolve_index, validate_index
+    from routing import Network, QueryError, search
+    from rail_store import RailStore
     from stations import distance
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +31,10 @@ def parser():
 
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
-        p.add_argument('--data-dir', type=Path, help='可信本地索引目录，默认 RAIL_DATA_DIR 或 ~/.cache/rail-explorer')
+        data = p.add_mutually_exclusive_group()
+        data.add_argument('--data-dir', type=Path, help='数据目录，默认 RAIL_DATA_DIR 或 ~/.cache/rail-explorer')
+        if name != 'index':
+            data.add_argument('--db', type=Path, help='指定单个只读 SQLite 文件')
         p.add_argument('--region', choices=(*REGIONS, 'custom'), help='未显式指定目录时按地区隔离')
         p.add_argument('--json', action='store_true', help='明确使用默认 JSON 格式')
         return p
@@ -37,6 +42,7 @@ def parser():
     index = command('index', '用本地 PBF、URL 或地区最新数据建立索引')
     index.add_argument('source', nargs='?', help='省略时按 --region 下载中国或日本最新 PBF')
     command('info', '读取本地索引版本')
+    command('validate', '检查 SQLite、索引版本、记录数和空间索引')
     for cmd, desc in [('station', '本地站名或要素 ID 搜索'), ('line', '本地线路关系搜索')]:
         p = command(cmd, desc)
         p.add_argument('query')
@@ -106,9 +112,14 @@ def write_kml(target, legs, tracks, title):
 def run(args):
     spec = specification(args)
     region = args.region or spec.get('region')
-    base = args.data_dir or os.environ.get('RAIL_DATA_DIR')
+    db_file = getattr(args, 'db', None)
+    if db_file is not None and not db_file.expanduser().is_file():
+        raise QueryError('missing_index', '数据库文件不存在。', database=str(db_file))
+    base = db_file or args.data_dir or os.environ.get('RAIL_DATA_DIR')
     root = Path(base).expanduser() if base else Path.home() / '.cache' / 'rail-explorer' / (region or 'custom')
     if args.command == 'index':
+        if root.is_file():
+            raise ValueError('建库请指定输出目录，不能指定已有数据库文件。')
         previous = read_metadata(resolve_index(root)).get('region')
         if previous and previous != (region or 'custom'):
             raise QueryError('region_mismatch', '目录中已有其他地区的数据，请指定独立目录。')
@@ -123,23 +134,29 @@ def run(args):
                         '--region', region or 'custom'], env=dict(os.environ, RAIL_DATA_DIR=str(root.absolute())),
                        stdout=sys.stderr, check=True)
     directory = resolve_index(root)
-    if not (directory / 'way_to_nodes.pkl').is_file():
-        raise QueryError('missing_index', '未找到索引，请先执行 rail index。', directory=str(root))
-    metadata = read_metadata(directory)
-    if metadata and metadata.get('index_format') != INDEX_FORMAT:
-        raise ValueError('索引格式不兼容，请重新生成。')
+    if not database_path(directory).is_file():
+        raise QueryError('missing_index', '未找到 rail.db，请先执行 rail index。', directory=str(root))
+    with RailStore(directory) as store:
+        return query(args, store, directory, region, spec)
+
+
+def query(args, store, directory, region, spec):
+    metadata = store.info
     if region and metadata.get('region') != region:
         raise QueryError('region_mismatch', '本地索引地区与请求不符。')
     result = dict(region=metadata.get('region'), data_date=metadata.get('data_date'))
+    if args.command == 'validate':
+        return dict(result, counts=validate_index(directory), index_format=metadata['index_format'])
     if args.command in ('index', 'info'):
-        return dict(result, directory=str(directory), index_format=metadata.get('index_format'))
+        return dict(result, directory=str(database_path(directory).parent), database=str(database_path(directory)),
+                    index_format=metadata['index_format'], counts=metadata['counts'])
     if args.command in ('station', 'line'):
         if not 1 <= args.limit <= 100:
             raise ValueError('limit 应为 1 至 100。')
-        records = stations(directory) if args.command == 'station' else lines(load(directory, 'relations'))
+        records = store.station_records(args.query) if args.command == 'station' else store.lines()
         found = search(records, args.query)
         return dict(result, total=len(found), results=found[:args.limit])
-    network = Network(directory)
+    network = Network(store)
     legs, tracks = [], []
     for index, leg in enumerate(spec['legs']):
         try:
@@ -167,7 +184,7 @@ def main():
         result = dict(ok=True, **run(args))
     except QueryError as error:
         result = dict(ok=False, code=error.code, error=str(error), **error.details)
-    except (ValueError, OSError, RuntimeError, ImportError, EOFError, pickle.UnpicklingError,
+    except (ValueError, OSError, RuntimeError, ImportError, EOFError, sqlite3.Error,
             ElementTree.ParseError, subprocess.CalledProcessError) as error:
         result = dict(ok=False, code='error', error=str(error))
     print(json.dumps(result, ensure_ascii=False))

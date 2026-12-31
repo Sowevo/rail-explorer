@@ -1,8 +1,5 @@
 """收录停车点、车站、站台及 stop_area / route 关联。"""
 
-from pathlib import Path
-import pickle
-import os
 import osmium
 
 RAIL_MODES = {"train", "subway", "light_rail", "monorail", "tram"}
@@ -80,7 +77,7 @@ class Coordinates(osmium.SimpleHandler):
             self.coords[node.id] = (node.location.lat, node.location.lon)
 
 
-def build_station_index(pbf_path, data_dir, rail_ways, relations):
+def build_station_index(pbf_path, rail_ways, relations):
     handler = Features()
     tag_filter = osmium.filter.TagFilter(
         *(("railway", value) for value in ("station", "halt", "stop", "tram_stop", "platform")),
@@ -130,11 +127,5 @@ def build_station_index(pbf_path, data_dir, rail_ways, relations):
     features = {key: value for key, value in handler.features.items()
                 if value["rail"] and not value.get("bus_only") and (value["name"] or value.get('station_node')) and "coords" in value}
     data = {"features": features, "routes": routes}
-    path = Path(data_dir) / "stations.pkl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".pkl.tmp")
-    with temporary.open("wb") as output:
-        pickle.dump(data, output)
-    os.replace(temporary, path)
-    print(f"站点索引已保存：{len(features)} 个站点要素、{len(routes)} 条运行线路。", flush=True)
+    print(f"已收集站点：{len(features)} 个站点要素、{len(routes)} 条运行线路。", flush=True)
     return data

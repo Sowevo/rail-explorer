@@ -4,7 +4,6 @@ from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 from pathlib import Path
-import pickle
 import socket
 import sys
 from tempfile import TemporaryDirectory
@@ -253,20 +252,14 @@ class DownloadTests(unittest.TestCase):
                 writer.add_way(osmium.osm.mutable.Way(id=wid, nodes=nodes, tags=tags))
         self.body = fixture.read_bytes()
         data = self.directory / 'indexes'
-        paths = {'DATA_DIR': data}
-        for constant, filename in [('NODE_TO_WAYS_PATH', 'node_to_ways.pkl'),
-                                   ('WAY_TO_NODES_PATH', 'way_to_nodes.pkl'),
-                                   ('NODE_COORDS_PATH', 'node_coords.pkl'),
-                                   ('WAY_TO_META_PATH', 'way_to_meta.pkl')]:
-            paths[constant] = data / filename
-        with patch.multiple(parse_osm, **paths):
+        from rail_store import RailStore
+        with patch.object(parse_osm, 'DATA_DIR', data):
             parse_osm.prepare_index(self.url)
-        with (data / 'way_to_nodes.pkl').open('rb') as f:
-            self.assertEqual(pickle.load(f), {10: [1, 2], 11: [2, 3], 12: [3, 4]})
-        with (data / 'node_to_ways.pkl').open('rb') as f:
-            self.assertEqual(pickle.load(f)[2], {10, 11})
-        with (data / 'node_coords.pkl').open('rb') as f:
-            self.assertEqual(len(pickle.load(f)), 4)
+        with RailStore(data) as store:
+            self.assertEqual([store.ways[wid] for wid in (10, 11, 12)], [[1, 2], [2, 3], [3, 4]])
+            self.assertNotIn(13, store.ways)
+            self.assertEqual(store.node_ways[2], [10, 11])
+            self.assertEqual(store.info['counts']['nodes'], 4)
 
 
 if __name__ == '__main__':

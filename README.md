@@ -10,6 +10,8 @@
 
 想在没有 Docker 或浏览器的环境中使用？见 [CLI 安装和小样本演示](docs/cli.md) 与 [Rail Explorer Skill](skills/rail-explorer/SKILL.md)。可查询本地站点和线路，按起终点、途经站和换乘分段推算轨迹并导出 KML。网页操作保持不变。
 
+本分支本地版使用 SQLite v2。网页和 CLI 可直接共用一个 `rail.db`，旧数据请在新目录从 PBF 重建。下方正式 Docker 镜像的发布进度独立于本分支。
+
 ## 快速开始
 
 先安装并启动 Docker，下面三种方式任选一种。镜像支持 amd64 和 arm64，无需克隆代码或安装 Python。

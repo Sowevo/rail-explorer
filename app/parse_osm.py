@@ -1,5 +1,8 @@
 import osmium
-import pickle
+import json
+import sqlite3
+from datetime import datetime, timezone
+from index_store import build_database
 from tqdm import tqdm
 import os
 import argparse
@@ -12,10 +15,6 @@ from station_index import build_station_index
 
 DATA_DIR = Path(os.environ.get('RAIL_DATA_DIR', Path(__file__).resolve().parent / 'data'))
 RAILWAY_TYPES = ('rail', 'subway', 'light_rail', 'monorail')
-NODE_TO_WAYS_PATH = os.path.join(DATA_DIR, 'node_to_ways.pkl')
-WAY_TO_NODES_PATH = os.path.join(DATA_DIR, 'way_to_nodes.pkl')
-NODE_COORDS_PATH = os.path.join(DATA_DIR, 'node_coords.pkl')
-WAY_TO_META_PATH = os.path.join(DATA_DIR, 'way_to_meta.pkl')
 
 class RailWayHandler(osmium.SimpleHandler):
     def __init__(self, pbar=None):
@@ -94,6 +93,15 @@ class RailRelationHandler(osmium.SimpleHandler):
 def build_and_save_index(pbf_path):
     started = time.monotonic()
     os.makedirs(DATA_DIR, exist_ok=True)
+    with osmium.io.Reader(str(pbf_path)) as reader:
+        timestamp = reader.header().get('osmosis_replication_timestamp')
+    # 地图日期只取自文件头，不能用下载时间代替。
+    metadata = {'region': 'custom', **json.loads(os.environ.get('RAIL_BUILD_METADATA', '{}'))}
+    metadata.update(data_timestamp=timestamp or None,
+                    data_date=datetime.fromisoformat(timestamp.replace('Z', '+00:00')).date().isoformat()
+                    if timestamp else None,
+                    generator_revision=os.environ.get('RAIL_REVISION', 'local'),
+                    generated_at=datetime.now(timezone.utc).isoformat())
     print('第一遍：收集way和相关node id...')
     # 在底层只读取way并过滤轨道，避免为进度统计额外扫描整个文件。
     rail_filter = osmium.filter.TagFilter(
@@ -117,17 +125,13 @@ def build_and_save_index(pbf_path):
         osmium.apply(reader, relation_handler)
     relations = relation_handler.related_to(way_handler.way_to_nodes)
     print(f'共找到相关关系: {len(relations)} 个')
-    with open(NODE_TO_WAYS_PATH, 'wb') as f:
-        pickle.dump(way_handler.node_to_ways, f)
-    with open(WAY_TO_NODES_PATH, 'wb') as f:
-        pickle.dump(way_handler.way_to_nodes, f)
-    with open(NODE_COORDS_PATH, 'wb') as f:
-        pickle.dump(node_handler.node_coords, f)
-    with open(WAY_TO_META_PATH, 'wb') as f:
-        pickle.dump(way_handler.way_to_meta, f)
-    with open(Path(DATA_DIR) / 'relations.pkl', 'wb') as f:
-        pickle.dump(relations, f)
-    build_station_index(pbf_path, DATA_DIR, way_handler.way_to_nodes, relation_handler.relations)
+    stations = build_station_index(pbf_path, way_handler.way_to_nodes, relation_handler.relations)
+    del relation_handler
+    print('写入 SQLite 和 R-Tree 空间索引...', flush=True)
+    build_database(DATA_DIR, way_to_nodes=way_handler.way_to_nodes,
+                   node_coords=node_handler.node_coords, node_to_ways=way_handler.node_to_ways,
+                   way_to_meta=way_handler.way_to_meta, relations=relations, stations=stations,
+                   metadata=metadata)
     print(f'索引已保存，耗时 {time.monotonic() - started:.1f} 秒')
 
 
@@ -147,7 +151,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         prepare_index(args.source)
-    except (OSError, ValueError, RuntimeError, HTTPException) as error:
+    except (OSError, ValueError, RuntimeError, HTTPException, sqlite3.Error) as error:
         parser.exit(1, f'生成索引失败：{error}\n')
     except KeyboardInterrupt:
         parser.exit(130, '已中断；下载进度会保留，用同一链接重试即可续传。\n')

@@ -3,16 +3,13 @@
 import heapq
 import itertools
 import math
-import pickle
 from collections import defaultdict
 
 if __package__:
     from .connection import ConnectionPlanner
-    from .nearby import NearbyIndex
     from .stations import distance
 else:
     from connection import ConnectionPlanner
-    from nearby import NearbyIndex
     from stations import distance
 
 
@@ -21,20 +18,6 @@ class QueryError(ValueError):
         super().__init__(message)
         self.code = code
         self.details = details
-
-
-def load(root, name):
-    # 仅用于本地可信索引，与网页使用相同的格式。
-    with (root / (name + '.pkl')).open('rb') as stream:
-        return pickle.load(stream)
-
-
-def stations(root):
-    for (kind, ref), feature in load(root, 'stations')['features'].items():
-        if feature.get('name') and feature.get('rail'):
-            yield dict(id=f'{kind}{ref}', name=feature['name'], point=feature['coords'],
-                       stop_area=feature.get('stop_area'), station=bool(feature.get('station_node')),
-                       stop=bool(feature.get('stop_position')))
 
 
 def search(records, query):
@@ -46,16 +29,17 @@ def search(records, query):
                   key=lambda r: (r['name'].casefold() != key, not r.get('station'), r['name'], r['id']))
 
 
-def resolve_station(records, value):
+def resolve_station(store, value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('站点必须为站名或要素 ID。')
     key = value.strip().casefold()
+    records = list(store.station_records(key, exact=True))
     for r in records:
         if key == r['id']:
             return r
     candidates = [r for r in search(records, key) if r['name'].casefold() == key]
     if not candidates:
-        raise QueryError('station_not_found', f'找不到车站：{value}', candidates=search(records, key)[:10])
+        raise QueryError('station_not_found', f'找不到车站：{value}', candidates=search(store.station_records(key), key)[:10])
     # 同一 stop_area 内优先使用车站中心，不凭同名合并不同车站。
     groups = {}
     for record in candidates:
@@ -66,21 +50,11 @@ def resolve_station(records, value):
     return next(iter(groups.values()))
 
 
-def lines(relations):
-    for rid, relation in relations.items():
-        tags = relation['tags']
-        if tags.get('type') in ('route', 'route_master', 'railway'):
-            yield {'id': rid, 'name': tags.get('name') or tags.get('ref') or str(rid),
-                   'from': tags.get('from'), 'to': tags.get('to'), 'ref': tags.get('ref')}
-
-
 class Network:
-    def __init__(self, root):
-        self.planner = ConnectionPlanner(load(root, 'way_to_nodes'), load(root, 'node_coords'),
-                                         load(root, 'way_to_meta'), load(root, 'node_to_ways'))
-        self.index = NearbyIndex(self.planner.ways, self.planner.coords,
-                                 self.planner.metadata, load(root, 'relations'))
-        self.stations = list(stations(root))
+    def __init__(self, store):
+        self.store = store
+        self.planner = ConnectionPlanner(store.ways, store.coords, store.metadata, store.node_ways)
+        self.index = store.nearby
 
     def constraint(self, leg):
         line, rid = leg.get('line'), leg.get('relation_id')
@@ -92,12 +66,12 @@ class Network:
             return None
         if not isinstance(line, str) or not line.strip():
             raise ValueError('线路名不能为空。')
-        matches = [r for r in lines(self.index.relations) if line in (r['name'], r['ref'])]
+        matches = [r for r in self.store.lines() if line in (r['name'], r['ref'])]
         if len(matches) > 1:
             raise QueryError('ambiguous_line', '请用 relation_id 指定线路。', candidates=matches[:20])
         if matches:
             return set(self.index.relation_way_ids(matches[0]['id']))
-        ways = {wid for wid, meta in self.index.metadata.items() if line in (meta.get('name'), meta.get('ref'))}
+        ways = self.store.named_ways(line)
         if not ways:
             raise QueryError('line_not_found', f'找不到线路：{line}')
         return ways
@@ -108,7 +82,7 @@ class Network:
         via = leg.get('via', [])
         if not isinstance(via, list) or len(via) > 50:
             raise ValueError('via 应为最多 50 个站点的数组。')
-        stops = [resolve_station(self.stations, v).copy() for v in [leg.get('from'), *via, leg.get('to')]]
+        stops = [resolve_station(self.store, v) for v in [leg.get('from'), *via, leg.get('to')]]
         mode = leg.get('mode')
         if mode not in (None, 'rail', 'subway', 'light_rail', 'monorail'):
             raise ValueError('未知轨道类型。')
@@ -133,6 +107,7 @@ class LegGraph:
         self.allowed = allowed
         self.mode = mode
         self.splits = defaultdict(dict)
+        self.anchors = set()
         self.edges = defaultdict(list)
         self.expanded = set()
         self.points = {}
@@ -161,7 +136,9 @@ class LegGraph:
         if not self.mode:
             self.mode = self.p.metadata[wid]['tags'].get('railway')
         if abs(pos - round(pos)) < 1e-9:
-            return self.p.ways[wid][round(pos)]
+            node = self.p.ways[wid][round(pos)]
+            self.anchors.add(node)
+            return node
         key = (wid, pos)
         self.points[key] = projected
         self.splits[wid][pos] = key
@@ -175,15 +152,23 @@ class LegGraph:
             return
         self.expanded.add(wid)
         direction = self.p.metadata[wid]['tags'].get('oneway')
-        positions = sorted([*enumerate(self.p.ways[wid]), *self.splits[wid].items()])
-        for (a, u), (b, v) in itertools.pairwise(positions):
-            if any(type(n) is int and n not in self.p.coords for n in (u, v)):
-                continue
-            length = distance(self.point(u), self.point(v))
-            if direction != '-1':
-                self.edges[u].append((v, length, wid, a, b))
-            if direction not in ('yes', '1', 'true'):
-                self.edges[v].append((u, length, wid, b, a))
+        nodes, _, segments = self.index.store.way(wid)
+        # 仅在投影落入压缩边内部时重算这条边；span 仍指向原始节点序号。
+        for start, end, length in segments:
+            cuts = [pos for pos in self.splits.get(wid, ()) if start < pos < end]
+            cuts.extend(i for i in range(start + 1, end) if nodes[i] in self.anchors)
+            positions = [start, *sorted(cuts), end]
+            for a, b in itertools.pairwise(positions):
+                u = nodes[a] if isinstance(a, int) else self.splits[wid][a]
+                v = nodes[b] if isinstance(b, int) else self.splits[wid][b]
+                metres = length
+                if cuts:
+                    line = self.p.line({'way_id': wid, 'span': [a, b]})
+                    metres = sum(distance(x, y) for x, y in itertools.pairwise(line))
+                if direction != '-1':
+                    self.edges[u].append((v, metres, wid, a, b))
+                if direction not in ('yes', '1', 'true'):
+                    self.edges[v].append((u, metres, wid, b, a))
 
     def shortest(self, start, goal):
         if start == goal:

@@ -50,8 +50,18 @@ class RailCliTests(unittest.TestCase):
             raise AssertionError(data)
         return data
 
+    def test_standalone_db(self):
+        database = self.invoke('info')['database']
+        copy = self.root / 'standalone.db'
+        shutil.copyfile(database, copy)
+        self.assertEqual(self.invoke('validate', '--db', str(copy))['counts']['ways'], 4)
+        self.assertEqual(self.invoke('station', '起点', '--db', str(copy))['total'], 1)
+        self.assertEqual(self.invoke('info', '--db', 'missing.db', ok=False)['code'], 'missing_index')
+        self.assertEqual(self.invoke('info', '--db', str(copy), '--region', 'china', ok=False)['code'],
+                         'region_mismatch')
+
     def test_search(self):
-        self.assertEqual(self.invoke('info')['index_format'], 1)
+        self.assertEqual(self.invoke('info')['index_format'], 2)
         self.assertEqual(self.invoke('station', '同名', '--limit', '1')['total'], 2)
         self.assertEqual(self.invoke('line', '测试')['results'][0]['id'], 100)
 

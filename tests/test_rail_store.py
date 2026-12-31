@@ -1,0 +1,88 @@
+"""SQLite 快照的独立性、空间过滤、拓扑与原始几何一致性。"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
+from index_store import DATABASE, build_database, validate_index
+from rail_store import RailStore, RailStations
+from routing import Network
+from stations import distance
+
+
+class RailStoreTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.coords = {1: (35, 139), 2: (35.001, 139.01), 3: (35, 139.02),
+                       4: (35, 139.03), 5: (35, 139.04), 6: (35.01, 139.03)}
+        self.features = {
+            ('n', key): dict(name=name, coords=point, rail=True, station_node=True)
+            for key, name, point in [(1, '甲', self.coords[1]), (5, '乙', self.coords[5]),
+                                     (6, '丙', self.coords[6]), (7, '中', self.coords[2]),
+                                     (8, '半', (35.0005, 139.015))]}
+        self.data = dict(way_to_nodes={10: [1, 2, 3, 4, 5], 20: [4, 6]},
+                         node_coords=self.coords, node_to_ways={1:[10], 2:[10], 3:[10], 4:[10,20], 5:[10], 6:[20]},
+                         way_to_meta={w: {'id': w, 'tags': {'railway': 'rail'}} for w in [10, 20]},
+                         relations={100: dict(id=100, tags={'type':'route', 'route':'train', 'name':'R'},
+                                    members=[dict(type='w', ref=10, role=''), dict(type='w', ref=999, role=''),
+                                             dict(type='n', ref=1, role='stop')])},
+                         stations=dict(features=self.features, routes={100: dict(ways=[10], stops=[('n',1)])}))
+        build_database(self.root, **self.data)
+
+    def test_copy_and_snapshot_survives_replacement(self):
+        self.assertEqual(list(self.root.iterdir()), [self.root / DATABASE])
+        copy = self.root / 'example.db'
+        shutil.copyfile(self.root / DATABASE, copy)
+        with RailStore(copy) as store, RailStore(self.root) as original:
+            version = store.info['dataset_version']
+            self.assertEqual(version, original.info['dataset_version'])
+            with self.assertRaises(sqlite3.OperationalError):
+                store.db.execute('DELETE FROM ways')
+            build_database(self.root, **self.data)
+            self.assertEqual(original.ways[20], [4, 6])
+            with RailStore(self.root) as new:
+                self.assertNotEqual(new.info['dataset_version'], version)
+
+    def test_compressed_branch_and_interior_endpoints(self):
+        with RailStore(self.root) as store:
+            graph = Network(store)
+            self.assertEqual(len(store.way(10)[2]), 2)
+            leg, items = graph.leg({'from':'甲', 'to':'丙'})
+            self.assertEqual([s['span'] for s in leg['path']], [[0,3],[0,1]])
+            self.assertEqual(items[0]['coords'], [list(self.coords[1]), self.coords[2],
+                                                  self.coords[3], list(self.coords[4])])
+            length = sum(distance(self.coords[i], self.coords[i+1]) for i in range(1,4))
+            self.assertAlmostEqual(store.way(10)[2][0][2], length)
+            leg, _ = graph.leg({'from':'乙', 'via':['半'], 'to':'中'})
+            self.assertAlmostEqual(leg['path'][0]['span'][1], 1.5)
+            self.assertEqual(leg['path'][1]['span'][1], 1)
+
+    def test_spatial_and_relations(self):
+        with RailStore(self.root) as store:
+            self.assertEqual(store.nearby.query(35, 139, 100)['total'], 1)
+            self.assertEqual(store.nearby.parent_relations([10]), [100])
+            self.assertEqual(store.relations[100]['members'][1]['ref'], 999)
+            self.assertEqual(store.nearby.relation_way_ids(100), [10])
+            self.assertEqual(store.visible(35,139,35,139)['stations'][0]['lines'][0]['name'], 'R')
+            self.assertEqual(store.visible(35.0000001,139,35.0000002,139)['stations'], [])
+            self.assertEqual(RailStations(store).query(self.coords[1], [10])[0]['name'], '甲')
+            with ThreadPoolExecutor(4) as pool:
+                replies = list(pool.map(lambda i: store.nearby.query(35, 139, 100), range(40)))
+            self.assertTrue(all(row == replies[0] for row in replies))
+
+    def test_failed_build_and_corrupt_counts(self):
+        self.coords.pop(4)
+        with self.assertRaises(ValueError):
+            build_database(self.root, **self.data)
+        self.assertEqual(validate_index(self.root)['ways'], 2)
+        with sqlite3.connect(self.root / DATABASE) as db:
+            db.execute('DELETE FROM way_bounds WHERE id=10')
+        db.close()
+        with self.assertRaisesRegex(ValueError, '空间索引'):
+            validate_index(self.root)

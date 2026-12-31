@@ -3,7 +3,10 @@
 import math
 import re
 
-from station_index import RAIL_MODES, name
+if __package__:
+    from .station_index import RAIL_MODES, name
+else:
+    from station_index import RAIL_MODES, name
 
 
 class StationLines:
@@ -82,6 +85,10 @@ class StationMap:
             for lon_cell in range(math.floor(west / self.CELL), math.floor(east / self.CELL) + 1):
                 found.extend(s for s in self.cells.get((lat_cell, lon_cell), ())
                              if south <= s['lat'] <= north and west <= s['lon'] <= east)
+        return self.rank(found, south, west, north, east, limit)
+
+    @staticmethod
+    def rank(found, south, west, north, east, limit):
         lat, lon = (south + north) / 2, (west + east) / 2
         found.sort(key=lambda s: ((s['lat'] - lat)**2 + ((s['lon'] - lon)*math.cos(math.radians(lat)))**2, s['id']))
         return {'stations': found[:limit], 'truncated': len(found) > limit}

@@ -4,7 +4,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import pickle
 import sys
 import tempfile
 import unittest
@@ -24,9 +23,8 @@ class DataApiTests(unittest.TestCase):
             'node_coords': {10:(35,139), 11:(35,139.001), 12:(35,139.002)},
             'way_to_meta': {1:{'name':'测试', 'tags':{'name':'测试','railway':'rail'}}, 2:{'tags':{}}},
         }
-        for name, value in fixtures.items():
-            with open(Path(cls.directory.name) / (name + '.pkl'), 'wb') as stream:
-                pickle.dump(value, stream)
+        from index_store import build_database
+        build_database(cls.directory.name, **fixtures, relations={}, stations={'features': {}, 'routes': {}})
         spec = importlib.util.spec_from_file_location('rail_data_test_app', APP_DIR / 'app.py')
         cls.module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = cls.module
@@ -42,6 +40,7 @@ class DataApiTests(unittest.TestCase):
                 handler.close()
                 cls.module.app.logger.removeHandler(handler)
         sys.modules.pop(cls.module.__name__, None)
+        cls.module.store.close()
         cls.directory.cleanup()
 
     def post(self, ids, version=None):

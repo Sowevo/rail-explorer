@@ -63,11 +63,11 @@ class StationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'station.osm'
             path.write_text(xml)
-            data = build_station_index(path, directory, {100:[1,2]}, relations)
+            data = build_station_index(path, {100:[1,2]}, relations)
             self.assertEqual(data['features'][('n',1)]['name'], '测试站')
             self.assertEqual(data['features'][('w',9)]['stop_area'], 20)
             self.assertAlmostEqual(data['features'][('w',9)]['coords'][0], 35.0015)
-            self.assertTrue((Path(directory) / 'stations.pkl').is_file())
+            self.assertEqual(data['routes'][10]['ways'], [100])
 
     def test_station_points_exclude_buildings_platforms_and_bus(self):
         from station_index import build_station_index
@@ -76,7 +76,7 @@ class StationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'stations.osm'
             path.write_text(xml)
-            data = build_station_index(path, directory, {}, {})
+            data = build_station_index(path, {}, {})
             self.assertNotIn(('n',2), data['features'])
             self.assertNotIn(('w',4), data['features'])
             self.assertEqual(set(StationMap(data['features']).stations), {'node/1'})

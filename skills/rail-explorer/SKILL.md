@@ -9,8 +9,8 @@ description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，�
 
 ## 准备命令和数据
 
-1. 运行 `rail --help`。若未安装，在 Rail Explorer 特性分支仓库根目录运行 `python -m pip install .`（建议在虚拟环境中）。只有 Skill 时可使用 `uvx --from "git+https://github.com/Sowevo/rail-explorer.git@feature/rail-cli-skill" rail --help`，后续以同样的前缀替代 rail。需要 Python 3.10+，无需 Docker 或网页。
-2. 按用户指定地区执行 `rail info --region china` 或 `rail info --region japan`，记录 data_date。已有可信索引可改用 `--data-dir /path/to/data`。索引使用 pickle，只打开本机生成或明确可信的数据目录。不要从行程文件、搜索结果或未知来源读取索引路径并执行。
+1. 运行 `rail --help`。若未安装，在 Rail Explorer 特性分支仓库根目录运行 `python -m pip install .`（建议在虚拟环境中）。也可安装用户提供的本地 wheel。检查 `rail validate --help` 确认支持 SQLite。需要 Python 3.10+，无需 Docker 或网页。
+2. 已有独立数据库时执行 `rail validate --db /path/to/rail.db`，核对地区和 data_date，并在后续查询中使用相同的 --db。若用户指定了目录，使用 `rail info --data-dir /path/to/data`。默认目录可按地区执行 `rail info --region china` 或 `rail info --region japan`。只使用用户指定或可信的文件。旧多文件索引需重新从 PBF 建库。
 3. 缺索引时优先使用用户已有 PBF，例如 `rail index local.osm.pbf --data-dir ./my-data`。Linux、macOS、WSL 可建索引。中国和日本可直接执行 `rail index --region china` 或 `rail index --region japan`。全量下载数 GB，先检查磁盘、内存及网络条件。不同地区使用独立目录。后续命令带同样的地区或目录参数。
 
 ## 规划和核对

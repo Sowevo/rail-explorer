@@ -4,22 +4,21 @@ import fcntl
 import json
 import os
 import resource
+import sqlite3
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from index_store import INDEX_FORMAT, resolve_index, validate_index
+from index_store import DATABASE, resolve_index, validate_index
 
 
 def generate(source, root, region='custom'):
     # 下载缓存和锁不在索引目录内；新一代失败不会影响旧索引。
     from pbf_download import download_pbf
-    import osmium
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with (root / '.index.lock').open('a') as lock:
@@ -34,31 +33,21 @@ def generate(source, root, region='custom'):
         download_seconds = time.monotonic() - download_started
         if not pbf.is_file():
             raise FileNotFoundError(f'本地 PBF 不存在：{pbf}')
-        with osmium.io.Reader(str(pbf)) as reader:
-            timestamp = reader.header().get('osmosis_replication_timestamp')
-        # 数据日期只能来自 PBF 元信息，不能用下载时间冒充。
-        data_date = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).date().isoformat() if timestamp else None
         versions = root / 'indexes'
         versions.mkdir(exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix='generation-', dir=versions))
         old = resolve_index(root)
         try:
-            env = dict(os.environ, RAIL_DATA_DIR=str(stage))
+            metadata = {'region': region}
+            if remote:
+                state = json.loads((pbf.parent / 'download.json').read_text())
+                metadata['source_signature'] = state['source']
+            env = dict(os.environ, RAIL_DATA_DIR=str(stage), RAIL_BUILD_METADATA=json.dumps(metadata))
             parse_started = time.monotonic()
             subprocess.run([sys.executable, str(Path(__file__).with_name('parse_osm.py')), str(pbf)],
                            env=env, check=True)
             parse_seconds = time.monotonic() - parse_started
             usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-            metadata = {
-                'index_format': INDEX_FORMAT, 'region': region,
-                'data_date': data_date, 'data_timestamp': timestamp or None,
-                'generated_at': datetime.now(timezone.utc).isoformat(),
-                'generator_revision': os.environ.get('RAIL_REVISION', 'local'),
-            }
-            if remote:
-                state = json.loads((pbf.parent / 'download.json').read_text())
-                metadata['source_signature'] = state['source']
-            (stage / 'metadata.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
             validate_started = time.monotonic()
             validate_index(stage)
             validate_seconds = time.monotonic() - validate_started
@@ -78,7 +67,7 @@ def generate(source, root, region='custom'):
             'validate_seconds': round(validate_seconds, 2),
             'parse_cpu_seconds': round(usage.ru_utime + usage.ru_stime, 2),
             'parse_peak_rss_mib': round(usage.ru_maxrss / (1048576 if sys.platform == 'darwin' else 1024), 2),
-            'index_mib': round(sum(p.stat().st_size for p in stage.glob('*.pkl')) / 1048576, 2),
+            'index_mib': round((stage / DATABASE).stat().st_size / 1048576, 2),
         }
         print('构建统计：' + json.dumps(metrics), flush=True)
         print(f'索引已就绪：{root / "current"}；正在运行的网页请重启以加载新数据。', flush=True)
@@ -86,7 +75,7 @@ def generate(source, root, region='custom'):
 
 def serve(root):
     directory = resolve_index(root)
-    if not (directory / 'way_to_nodes.pkl').exists():
+    if not (directory / DATABASE).exists():
         from flask import Flask
         from gunicorn.app.base import BaseApplication
         empty = Flask(__name__)
@@ -133,7 +122,7 @@ def main():
             validate_index(resolve_index(root))
         else:
             serve(root)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{error}\n')
     except KeyboardInterrupt:
         parser.exit(130, '已中断，原索引不变，下载进度保留。\n')

@@ -20,14 +20,19 @@ class StationIndex:
             for wid in route["ways"]:
                 self.way_routes.setdefault(wid, set()).add(rid)
 
+    def candidates(self, point, radius):
+        return self.features.items()
+
+    def related(self, wid):
+        return {key for rid in self.way_routes.get(wid, ()) for key in self.routes[rid]["stops"]}
+
     def query(self, point, way_ids, radius=1500):
         # 端点命名不能被行程中途经过的停车点抢占。
         endpoint_way = way_ids[0] if way_ids else None
         nodes = set(self.ways.get(endpoint_way, ()))
-        related = {key for rid in self.way_routes.get(endpoint_way, ())
-                   for key in self.routes[rid]["stops"]}
+        related = self.related(endpoint_way)
         candidates = {}
-        for key, feature in self.features.items():
+        for key, feature in self.candidates(point, radius):
             if not feature["name"] or not feature.get("rail"):
                 continue
             metres = distance(point, feature["coords"])

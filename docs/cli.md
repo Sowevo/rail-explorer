@@ -9,11 +9,7 @@ python -m pip install .
 rail --help
 ```
 
-也可从 Git 仓库直接安装，尚未发布到 PyPI。
-
-```bash
-uv tool install "git+https://github.com/Sowevo/rail-explorer.git@feature/rail-cli-skill"
-```
+也可以安装本地构建的 wheel 文件。此版需要 SQLite 的 R-Tree 扩展（标准 CPython 发行版通常已启用）。
 
 ## 先跑一个小样本
 
@@ -31,10 +27,12 @@ unset RAIL_DATA_DIR
 
 ## 数据管理
 
-- 已有网页数据可直接指定 `rail info --data-dir ./data`，支持索引目录或含 current 的上级目录。只使用自己生成或可信来源的 pickle 索引。反序列化恶意 pickle 可以执行代码。
+- 网页和 CLI 读取同一份 SQLite v2 数据库。旧版多文件索引不再加载，使用原始 PBF 在新目录重新生成即可。数据库只需复制一个文件，文件名可改为地区名。
+- 已有数据库时先用 `rail validate --db ./hamburg.rail.db` 检查版本、SQLite 完整性、记录数和空间索引。查询可用 `rail station Rathaus --db ./hamburg.rail.db`。建议只使用可信数据源。
+- `rail info --data-dir ./data` 的 database 字段给出数据库文件路径。目录可直接包含 rail.db，或通过 current 链接定位。网页设置 `RAIL_DATA_DIR` 为同一目录或单个数据库文件，安装网页依赖后执行 `python app/app.py`。只读目录请另设可写的 `RAIL_LOG_DIR`。
 - 本地文件用 `rail index example.osm.pbf --data-dir ./data/example`。下载和生成复用项目的建索引入口，需要 POSIX 文件锁，建议 Linux、macOS 或 WSL。
 - 中日全量数据用 `rail index --region china` 或 `rail index --region japan`。首次会下载原始 PBF 并生成索引，需要数 GB 下载和额外的临时空间、内存。新索引验证通过后切换 current 并清理上一代。查询与导出可离线使用。更新前请结束同目录的查询。
-- 目录优先级依次为 `--data-dir`、`RAIL_DATA_DIR`、`~/.cache/rail-explorer/<region>`。缺省地区为 custom。显式目录是最终目录，地区参数会校验索引元数据。旧索引没有地区信息时只传目录。
+- 目录优先级依次为 `--data-dir`、`RAIL_DATA_DIR`、`~/.cache/rail-explorer/<region>`。缺省地区为 custom。显式目录是最终目录，地区参数会校验索引元数据。查询也可用 --db 直接指定文件，与 --data-dir 互斥。
 
 ## 从行程 JSON 生成 KML
 

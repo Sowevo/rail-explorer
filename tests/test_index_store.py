@@ -1,8 +1,7 @@
 """完整生成、失败保留与运行中锁定同一代索引的回归测试。"""
 import fcntl
-import json
 import os
-import pickle
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from container_cli import generate
-from index_store import INDEX_FILES, resolve_index, validate_index
+from index_store import DATABASE, read_metadata, resolve_index, validate_index
 from pbf_fixture import write_pbf
 
 
@@ -25,8 +24,8 @@ class IndexStoreTests(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=False):
                 generate(str(pbf), root, 'japan')
                 first = resolve_index(root)
-                self.assertEqual(validate_index(first)['way_to_nodes.pkl'], 1)
-                meta = json.loads((first / 'metadata.json').read_text())
+                self.assertEqual(validate_index(first)['ways'], 1)
+                meta = read_metadata(first)
                 self.assertEqual(meta['data_date'], '2026-09-10')
                 self.assertEqual(meta['region'], 'japan')
                 with patch('container_cli.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'parser')):
@@ -53,12 +52,12 @@ class IndexStoreTests(unittest.TestCase):
             root = Path(temp)
             with self.assertRaises(FileNotFoundError):
                 validate_index(root)
-            for name in INDEX_FILES:
-                (root / name).write_bytes(pickle.dumps({1: [1]}))
-            (root / 'metadata.json').write_text('{"index_format": 999}')
+            with sqlite3.connect(root / DATABASE) as db:
+                db.execute('PRAGMA user_version=999')
+            db.close()
             with self.assertRaisesRegex(ValueError, '不兼容'):
                 validate_index(root)
 
-    def test_legacy_directory_still_resolves(self):
+    def test_standalone_directory_resolves(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(resolve_index(temp), Path(temp))
