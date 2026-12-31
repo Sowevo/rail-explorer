@@ -10,7 +10,7 @@
 
 想在没有 Docker 或浏览器的环境中使用？见 [CLI 安装和小样本演示](docs/cli.md) 与 [Rail Explorer Skill](skills/rail-explorer/SKILL.md)。可查询本地车站、线路及附近轨道，混用车站和坐标规划行程，批量核查里程、换线和折返，分段导出 KML、GPX 或 GeoJSON。网页保留在线地点搜索，也可切换到本地车站或线路。新版数据库支持按 OSM 多语言名称和别名搜索。
 
-本分支本地版使用 SQLite v2。网页和 CLI 可直接共用一个 `rail.db`，旧数据请在新目录从 PBF 重建。下方正式 Docker 镜像的发布进度独立于本分支。
+本分支使用 SQLite v2。首次正式发布预建库后，CLI 可用 `rail data list` 查看地区，直接执行 `rail station 北京南 --region china` 自动安装。离线使用加 `--offline`。网页和 CLI 可直接共用一个 `rail.db`，旧数据请在新目录从 PBF 重建。下方正式 Docker 镜像的发布进度独立于本分支。
 
 ## 快速开始
 

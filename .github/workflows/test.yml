@@ -1,7 +1,7 @@
 name: Tests
 on:
   push:
-    branches: [main]
+    branches: [main, feature/rail-cli-skill]
   pull_request:
 permissions:
   contents: read
@@ -20,8 +20,12 @@ jobs:
       - uses: actions/setup-node@v7.0.0
         with:
           node-version: '22'
-      - run: pip install -r requirements-docker.txt
+      - run: pip install -r requirements-docker.txt .
       - run: python -m unittest discover -s tests -p 'test_*.py'
+      - name: 验证安装后的 CLI 和 Skill（只读，不发布）
+        run: |
+          rail data list --offline
+          python -c "from scripts.distribute import *; package_program(Path('$RUNNER_TEMP'))"
       - run: node --test tests/*.cjs
       - uses: docker/setup-buildx-action@v4.4.1
       - name: 构建测试镜像（持久化缓存）

@@ -13,7 +13,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from pbf_fixture import write_pbf
-from release import run, smoke
+from release import run, smoke, read_metadata
 
 
 def missing_data(image):
@@ -54,19 +54,19 @@ def main():
                                   '-v', f'{empty}:/input/empty.osm.pbf:ro',
                                   image, 'index', '/input/empty.osm.pbf'])
         assert rejected.returncode != 0 and before == (data / 'current').resolve()
-        server = ThreadingHTTPServer(('0.0.0.0', 0),
+        server = ThreadingHTTPServer(('127.0.0.1', 0),
                                      partial(SimpleHTTPRequestHandler, directory=temp))
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            run('docker', 'run', '--rm', '--user', user, '--add-host', 'host.docker.internal:host-gateway',
+            run('docker', 'run', '--rm', '--user', user, '--network', 'host',
                 '-v', mount, image, 'index',
-                f'http://host.docker.internal:{server.server_port}/fixture.osm.pbf', '--region', 'japan')
+                f'http://127.0.0.1:{server.server_port}/fixture.osm.pbf', '--region', 'japan')
             cached = next((data / 'downloads').rglob('source.osm.pbf'))
             modified = cached.stat().st_mtime_ns
             run('docker', 'run', '--rm', '--user', user,
-                '--add-host', 'host.docker.internal:host-gateway', '-v', mount, image, 'index',
-                f'http://host.docker.internal:{server.server_port}/fixture.osm.pbf', '--region', 'japan')
+                '--network', 'host', '-v', mount, image, 'index',
+                f'http://127.0.0.1:{server.server_port}/fixture.osm.pbf', '--region', 'japan')
             assert cached.stat().st_mtime_ns == modified
         finally:
             server.shutdown()
@@ -74,7 +74,7 @@ def main():
             thread.join()
         current = (data / 'current').resolve()
         assert current != before
-        assert json.loads((current / 'metadata.json').read_text())['data_date'] == '2026-09-10'
+        assert read_metadata(current)['data_date'] == '2026-09-10'
         run('docker', 'run', '--rm', '--user', user, '-v', mount, image, 'validate')
         # 单独生成只含索引的上下文；验证内置版开箱即用。
         context = root / 'bundle'

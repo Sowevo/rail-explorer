@@ -7,6 +7,7 @@ WORKDIR /opt/rail
 COPY requirements.txt requirements-docker.txt ./
 RUN pip install --no-cache-dir -r requirements-docker.txt && python -c "import osmium, gunicorn"
 COPY app ./app
+RUN chmod -R a+rX ./app
 # 提交号只影响版本信息，不使系统库和 Python 依赖层失效。
 ARG REVISION=local
 LABEL org.opencontainers.image.source="https://github.com/Sowevo/rail-explorer" \

@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from index_store import DATABASE, resolve_index, validate_index
+from index_store import DATABASE, database_path, resolve_index, validate_index
 
 
 def generate(source, root, region='custom'):
@@ -26,6 +26,8 @@ def generate(source, root, region='custom'):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('已有索引任务正在运行，请等待完成。')
+        if (root / 'managed.json').exists():
+            raise ValueError('该目录由 rail data 管理，请另选目录。')
         os.environ.setdefault('RAIL_DOWNLOAD_DIR', str(root / 'downloads'))
         download_started = time.monotonic()
         remote = urlsplit(source).scheme.lower() in ('http', 'https')
@@ -75,7 +77,7 @@ def generate(source, root, region='custom'):
 
 def serve(root):
     directory = resolve_index(root)
-    if not (directory / DATABASE).exists():
+    if not database_path(directory).exists():
         from flask import Flask
         from gunicorn.app.base import BaseApplication
         empty = Flask(__name__)

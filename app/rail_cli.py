@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,11 +11,13 @@ import time
 from xml.etree import ElementTree
 
 if __package__:
+    from . import data_manager as dm
     from .index_store import database_path, read_metadata, resolve_index, validate_index
     from .routing import Network, QueryError, find_names
     from .rail_store import RailStore
     from .route_report import report, geojson, gpx
 else:
+    import data_manager as dm
     from index_store import database_path, read_metadata, resolve_index, validate_index
     from routing import Network, QueryError, find_names
     from rail_store import RailStore
@@ -28,7 +29,20 @@ REGIONS = ('china', 'japan')
 
 def parser():
     cli = argparse.ArgumentParser(prog='rail', description='本地铁路轨迹草案与 KML 导出（默认 JSON）')
+    cli.add_argument('--offline', action='store_true', help='禁止联网')
     commands = cli.add_subparsers(dest='command', required=True)
+
+    data = commands.add_parser('data', help='管理默认缓存中的预构建 SQLite 数据库')
+    data.add_argument('--offline', action='store_true', default=argparse.SUPPRESS, help='禁止联网')
+    actions = data.add_subparsers(dest='action', required=True)
+    for action in ('list', 'check', 'install', 'update', 'rollback', 'remove', 'clean'):
+        sub = actions.add_parser(action)
+        if action not in ('list', 'check'):
+            sub.add_argument('region', type=dm.region_name, nargs='?' if action in ('update', 'clean') else None)
+        if action == 'update':
+            sub.add_argument('--all', action='store_true')
+        sub.add_argument('--offline', action='store_true', default=argparse.SUPPRESS, help='禁止联网')
+        sub.add_argument('--json', action='store_true')
 
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
@@ -36,7 +50,8 @@ def parser():
         data.add_argument('--data-dir', type=Path, help='数据目录，默认 RAIL_DATA_DIR 或 ~/.cache/rail-explorer')
         if name != 'index':
             data.add_argument('--db', type=Path, help='指定单个只读 SQLite 文件')
-        p.add_argument('--region', choices=(*REGIONS, 'custom'), help='未显式指定目录时按地区隔离')
+        p.add_argument('--region', type=dm.region_name, help='未显式指定目录时按地区隔离')
+        p.add_argument('--offline', action='store_true', default=argparse.SUPPRESS, help='禁止联网')
         p.add_argument('--json', action='store_true', help='明确使用默认 JSON 格式')
         if name in ('station', 'line', 'nearby', 'route', 'build', 'batch'):
             p.add_argument('--lang', help='首选显示语言，如 en、ja、zh-Hant。搜索始终匹配所有已收录名称')
@@ -106,9 +121,10 @@ def validate_spec(spec, region):
         raise ValueError('legs 必须是包含 1 至 100 段的数组。')
     if not isinstance(spec.get('title', ''), str):
         raise ValueError('title 应为字符串。')
-    if 'region' in spec and (spec['region'] not in (*REGIONS, 'custom') or
-                             region and region != spec['region']):
-        raise ValueError('地区无效或与命令行不一致。')
+    if 'region' in spec:
+        selected = dm.region_name(spec['region'])
+        if region and region != selected:
+            raise ValueError('地区与命令行不一致。')
     return spec
 
 
@@ -147,14 +163,21 @@ def write_tracks(target, legs, tracks, title):
 
 
 def run(args):
+    if args.command == 'data':
+        return dm.manage(args)
     spec = specification(args)
     region = args.region or spec.get('region')
     db_file = getattr(args, 'db', None)
     if db_file is not None and not db_file.expanduser().is_file():
         raise QueryError('missing_index', '数据库文件不存在。', database=str(db_file))
     base = db_file or args.data_dir or os.environ.get('RAIL_DATA_DIR')
-    root = Path(base).expanduser() if base else Path.home() / '.cache' / 'rail-explorer' / (region or 'custom')
+    root = Path(base).expanduser() if base else dm.cache() / (region or 'custom')
+    if (not base and region and region != 'custom' and not dm.offline(args)
+            and args.command in ('station', 'line', 'nearby', 'route', 'build', 'batch')):
+        dm.ensure(region)
     if args.command == 'index':
+        if (root / 'managed.json').exists():
+            raise ValueError('此目录由 rail data 管理，请用 --data-dir 指定独立建库目录。')
         if root.is_file():
             raise ValueError('建库请指定输出目录，不能指定已有数据库文件。')
         previous = read_metadata(resolve_index(root)).get('region')
@@ -165,6 +188,8 @@ def run(args):
             if region not in REGIONS:
                 raise ValueError('请指定 PBF 或 --region china/japan。')
             source = f'https://download.geofabrik.de/asia/{region}-latest.osm.pbf'
+        if dm.offline(args) and source.lstrip().lower().startswith(('http:', 'https:')):
+            raise ValueError('离线模式只允许本地 PBF。')
         if sys.platform == 'win32':
             raise ValueError('建索引使用 POSIX 文件锁，请使用 Linux、macOS 或 WSL。')
         subprocess.run([sys.executable, str(HERE / 'container_cli.py'), 'index', source,
@@ -172,7 +197,7 @@ def run(args):
                        stdout=sys.stderr, check=True)
     directory = resolve_index(root)
     if not database_path(directory).is_file():
-        raise QueryError('missing_index', '未找到 rail.db，请先执行 rail index。', directory=str(root))
+        raise QueryError('missing_index', '未找到 rail.db，请用 rail data install 地区 或 rail index。', directory=str(root))
     with RailStore(directory) as store:
         return query(args, store, directory, region, spec)
 
@@ -288,8 +313,7 @@ def main():
         result = dict(ok=True, **response)
     except QueryError as error:
         result = dict(ok=False, code=error.code, error=str(error), **error.details)
-    except (ValueError, OSError, RuntimeError, ImportError, EOFError, sqlite3.Error,
-            ElementTree.ParseError, subprocess.CalledProcessError) as error:
+    except dm.ERRORS + (ImportError, ElementTree.ParseError, subprocess.CalledProcessError) as error:
         result = dict(ok=False, code='error', error=str(error))
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result['ok'] else 1

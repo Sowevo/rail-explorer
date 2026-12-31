@@ -11,7 +11,10 @@ description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，�
 
 1. 运行 `rail --help`。若未安装，在 Rail Explorer 特性分支仓库根目录运行 `python -m pip install .`（建议在虚拟环境中）。也可安装用户提供的本地 wheel。检查 `rail validate --help` 确认支持 SQLite。需要 Python 3.10+，无需 Docker 或网页。
 2. 已有独立数据库时执行 `rail validate --db /path/to/rail.db`，核对地区和 data_date，并在后续查询中使用相同的 --db。若用户指定了目录，使用 `rail info --data-dir /path/to/data`。默认目录可按地区执行 `rail info --region china` 或 `rail info --region japan`。只使用用户指定或可信的文件。旧多文件索引需重新从 PBF 建库。
-3. 缺索引时优先使用用户已有 PBF，例如 `rail index local.osm.pbf --data-dir ./my-data`。Linux、macOS、WSL 可建索引。中国和日本可直接执行 `rail index --region china` 或 `rail index --region japan`。全量下载数 GB，先检查磁盘、内存及网络条件。不同地区使用独立目录。后续命令带同样的地区或目录参数。
+3. 从 0.2.0a10 起先运行 `rail data --help` 确认支持自动管理。用户未指定数据库时，先用 `rail data list --offline` 检查已安装地区。允许联网时可用 `rail data list` 查看已发布地区、compressed_size 和 size（字节）。显式 `--db`、`--data-dir` 或 RAIL_DATA_DIR 始终优先，不自动更新。管理命令只操作默认缓存。
+4. 已发布地区可直接运行 `rail station 北京南 --region china`，首次查询会下载预建库。下载前考虑网络和磁盘条件，受限时用 `--offline` 或 `RAIL_OFFLINE=1`。不要把搜索词、轨迹或用户文件放进下载地址。进度与更新失败提示在 stderr，解析 stdout JSON，核对 data_date。如要求使用最新数据，先 `rail data update china`。同一任务后续查询用 `--offline` 或固定 `rail info` 的 database 文件。
+5. 默认数据满 7 天且距上次检查满 24 小时才自动检查。失败时可能继续使用旧库，应告知数据日期。可用 `rail data check` 查看差异。仅按用户要求执行 rollback、remove 或 clean。回退后暂停自动更新，手动 update 恢复。
+6. 若尚未发布清单、地区未收录或禁止联网，优先使用已有 rail.db 或本地 PBF，例如 `rail index local.osm.pbf --data-dir ./my-data --offline`。Linux、macOS、WSL 可建库。中日全量 PBF 需要数 GB 下载和额外资源，不要因预建库下载失败擅自触发全量建库。
 
 ## 多语言名称（0.2.0a9 起）
 

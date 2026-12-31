@@ -100,11 +100,11 @@ Docker 默认以 root 写挂载目录；Linux 如需匹配宿主用户，可在�
 
 ### GitHub Actions
 
-- **Tests**：PR 和 main 更新只测试代码、构建本地测试镜像并验证容器入口，不发布。
-- **Publish images → Run workflow → program**：手动发布当前默认分支程序，
+- **Tests**：PR、feature/rail-cli-skill 和 main 更新只测试代码、构建本地测试镜像并验证容器入口，不发布。
+- **Publish images and databases → Run workflow → program**：手动发布当前默认分支程序，
   复用格式兼容的中日索引；没有索引或格式不兼容时重新生成。
   两国均验证成功才开始更新快捷标签，最后更新 `latest` 作为已发布代码的指针。
-- **Publish images → Run workflow → data**：选择 `all/china/japan`，
+- **Publish images and databases → Run workflow → data**：选择 `all/china/japan`，
   使用 `latest` 中记录的已发布提交；数据源版本未变就跳过。
   各国独立处理，一国失败不会阻止另一个更新。
 - **每日更新**：首次手动发布并确认中日构建资源充足后，在仓库
@@ -112,7 +112,9 @@ Docker 默认以 root 写挂载目录；Linux 如需匹配宿主用户，可在�
   `ENABLE_DATA_UPDATES=true`，才启用每天 UTC 05:23 的检查。
   不设置变量就只支持手动发布。GitHub 定时任务可能延迟或因长期无仓库活动而停用。
 
-镜像推送使用工作流的 `GITHUB_TOKEN`，不需要另存个人令牌。
+首次切换 SQLite 后先运行 program，再启用 data。程序发布前按需更新 pyproject.toml 版本号，同版本不同内容会拒绝覆盖。program 同时发布 wheel 和 Skill 到 v<版本>。程序和每日数据更新均从已验证的固定镜像导出 rail.db，生成含 ODbL 署名的 ZIP。每个地区使用 data-<地区>-<日期>-<摘要> 固定 Release，核对 GitHub 返回的 SHA-256 后再更新 [manifest.json](https://github.com/Sowevo/rail-explorer/releases/download/data/manifest.json)。仅清理匹配该命名的历史数据 Release，保留每区最新三份及清单引用的版本。清单替换时可能暂时不可用，上传失败会尝试恢复原文件。已安装的 CLI 仍可离线使用。
+
+正式发布需要 contents: write（Releases）和 packages: write（GHCR）。分支测试只有 contents: read。镜像推送使用工作流的 `GITHUB_TOKEN`，不需要另存个人令牌。
 首次发布后需在 GHCR 包设置中将包设为 **Public**，其他用户才能匿名拉取。
 每日任务不能在首次程序发布之前运行。发布任务串行，不取消正在构建的版本。
 固定标签遇到相同日期但不同数据时会报错，绝不覆盖已有版本。
@@ -149,7 +151,7 @@ RSS 只统计解析子进程，不包含容器文件缓存。
 - 连续执行两次时，查看测试镜像的 `CACHED`、缓存导入/导出和正式镜像复用日志；
   第二次整体更快也可能来自“跳过正式镜像构建”，不能全部归因于分层缓存。
 
-### 全量容器实测（2026-09-22）
+### 旧版全量容器实测（2026-09-22，非 SQLite 版）
 
 在独立测试服务器上，以 2 核、8 GiB 限额顺序生成，使用的数据快照日期为 2026-09-20。
 两国均完成索引生成、内置镜像构建和网页启动验证。

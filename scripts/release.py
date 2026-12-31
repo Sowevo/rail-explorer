@@ -1,5 +1,6 @@
 """在 Actions 中发布；不把每日数据更新混入尚未发布的代码。"""
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -7,12 +8,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
+import sqlite3
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'app'))
+from index_store import read_metadata
+from scripts.distribute import publish_data, publish_manifest, publish_program
 
 
 def run(*args, capture=False):
@@ -63,7 +72,7 @@ def export_index(image, destination):
 
 
 def smoke(image):
-    # 真正启动 HTTP 服务，除了 pickle 校验还检查应用能否完整加载索引。
+    # 真正启动 HTTP 服务，除了 SQLite 校验还检查应用能否完整加载索引。
     container = run('docker', 'run', '-d', image, capture=True)
     try:
         for _ in range(60):
@@ -95,14 +104,16 @@ def country(repository, base, revision, region, mode):
         metadata = {}
         if exists(previous):
             export_index(previous, current)
-            metadata_path = current / 'metadata.json'
-            if metadata_path.exists():
-                metadata = json.loads(metadata_path.read_text())
+            try:
+                metadata = read_metadata(current)
+            except (sqlite3.Error, ValueError):
+                print(f'{region}：旧索引格式不兼容，需重建。', flush=True)
         # 在目标程序镜像里读取格式版本，不能把工作流分支的版本混进来。
         version = int(run('docker', 'run', '--rm', '--entrypoint', 'python', base, '-c',
                           "import sys; sys.path.insert(0, '/opt/rail/app'); from index_store import INDEX_FORMAT; print(INDEX_FORMAT)",
                           capture=True))
-        compatible = metadata.get('index_format') == version and metadata.get('region') == region
+        compatible = (metadata.get('index_format') == version and metadata.get('region') == region
+                      and metadata.get('name_index') == 1)
         if compatible and mode == 'data':
             signature = json.loads(run('docker', 'run', '--rm', '--entrypoint', 'python',
                 base, '-c', "import sys,json; sys.path.insert(0, '/opt/rail/app'); from pbf_download import _probe; print(json.dumps(_probe(sys.argv[1])))",
@@ -119,7 +130,7 @@ def country(repository, base, revision, region, mode):
             run('docker', 'run', '--rm', '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{work}:/data', base, 'index', url, '--region', region)
             shutil.rmtree(current)
             shutil.copytree((work / 'current').resolve(), current)
-            metadata = json.loads((current / 'metadata.json').read_text())
+            metadata = read_metadata(current)
         date = metadata.get('data_date')
         if not date or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
             raise RuntimeError('PBF 未提供可信数据日期，无法发布日期标签。')
@@ -129,8 +140,8 @@ def country(repository, base, revision, region, mode):
             existing = root / 'existing'
             existing.mkdir()
             export_index(image, existing)
-            recorded = json.loads((existing / 'metadata.json').read_text())
-            for field in ('data_timestamp', 'source_signature', 'index_format', 'region'):
+            recorded = read_metadata(existing)
+            for field in ('data_timestamp', 'source_signature', 'index_format', 'region', 'name_index'):
                 if recorded.get(field) != metadata.get(field):
                     raise RuntimeError(f'固定标签 {image} 已存在且数据不同，不覆盖；请检查数据源或发布新的代码提交。')
         else:
@@ -167,19 +178,27 @@ def main():
     # 后续镜像锁定基础镜像 digest，防止构建期间标签改变。
     base_digest = run('docker', 'inspect', '-f', '{{index .RepoDigests 0}}', base, capture=True)
     regions = ['china', 'japan'] if args.mode == 'program' or args.region == 'all' else [args.region]
-    ready, failures = {}, []
+    ready, updates, failures = {}, {}, []
     for region in regions:
         try:
             image = country(repository, base_digest, revision, region, args.mode)
             if image:
-                ready[region] = image
+                # 从已验证的固定镜像导出，确保重试和复用时发布同一份 SQLite。
+                print(f'{region}：打包并验证 Release 数据库', flush=True)
+                item = publish_data(image, region, revision, export_index)
                 if args.mode == 'data':
+                    publish_manifest({region: item}, revision)
                     promote(repository, region, image)
-        except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                else:
+                    ready[region] = image
+                    updates[region] = item
+        except (RuntimeError, OSError, ValueError, KeyError, HTTPException, sqlite3.Error, subprocess.CalledProcessError) as error:
             failures.append(f'{region}: {error}')
     if failures:
         raise RuntimeError('\n'.join(failures))
     if args.mode == 'program':
+        publish_program(revision)
+        publish_manifest(updates, revision)
         for region, image in ready.items():
             promote(repository, region, image)
         # 最后更新已发布代码的指针；每日任务据此选择代码。

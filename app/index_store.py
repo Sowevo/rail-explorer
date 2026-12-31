@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import zlib
@@ -36,11 +37,24 @@ CREATE VIRTUAL TABLE map_bounds USING rtree(id, south, north, west, east);
 """
 
 
+def managed_path(root, item):
+    key = item.get('sha256', '')
+    if not re.fullmatch('[a-f0-9]{64}', key):
+        raise ValueError('无效的数据库快照 ID。')
+    return root / 'managed' / (key + '.db')
+
+
 def resolve_index(root):
     root = Path(root)
     if root.is_file():
         return root
-    return (root / 'current').resolve() if (root / 'current').exists() else root
+    if (root / 'current').exists():
+        return (root / 'current').resolve()
+    marker = root / 'managed.json'
+    if marker.is_file() and not (root / DATABASE).exists():
+        state = json.loads(marker.read_text(encoding='utf-8'))
+        return managed_path(root, state['current'])
+    return root
 
 
 def database_path(directory):
