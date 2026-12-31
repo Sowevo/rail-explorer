@@ -13,6 +13,12 @@ description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，�
 2. 已有独立数据库时执行 `rail validate --db /path/to/rail.db`，核对地区和 data_date，并在后续查询中使用相同的 --db。若用户指定了目录，使用 `rail info --data-dir /path/to/data`。默认目录可按地区执行 `rail info --region china` 或 `rail info --region japan`。只使用用户指定或可信的文件。旧多文件索引需重新从 PBF 建库。
 3. 缺索引时优先使用用户已有 PBF，例如 `rail index local.osm.pbf --data-dir ./my-data`。Linux、macOS、WSL 可建索引。中国和日本可直接执行 `rail index --region china` 或 `rail index --region japan`。全量下载数 GB，先检查磁盘、内存及网络条件。不同地区使用独立目录。后续命令带同样的地区或目录参数。
 
+## 多语言名称（0.2.0a9 起）
+
+- 检查 `rail info` 的 name_index。为 1 时先按用户原文搜索，例如 `rail station "Guangzhou South" --region china --lang en` 或 `rail line "京滬高速鉄道" --region china --lang en`。旧库缺少索引时改用已知原名或 ID，需要多语言检索时换用新库或重建。
+- `--lang` 仅影响显示。display_name 可能回退到原名。名称来自 OSM，未自动翻译或转换简繁。核对 matched_name、matched_tag 与 match_type，尤其注意 old_name、站区共用别名及归一化重名。搜索无结果不能证明车站不存在。
+- 起终点、途经站和线路选择均可使用完整别名。substring 只能用于发现候选，核对位置和方向后改用 ID。线路别名直接传入，不要加限定原字段的 `name:` 前缀。
+
 ## 使用坐标或车站
 
 - 起点、终点、各途经点可独立使用站名、站点 ID 或坐标。先检查 `rail route --help` 是否标明 WGS84（0.2.0a6 起）。用户指定轨道中途位置时保留原坐标，不要替换为最近车站。

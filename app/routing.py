@@ -11,9 +11,11 @@ from dataclasses import dataclass
 if __package__:
     from .connection import ConnectionPlanner
     from .stations import distance
+    from .osm_names import display, labels
 else:
     from connection import ConnectionPlanner
     from stations import distance
+    from osm_names import display, labels
 
 
 class QueryError(ValueError):
@@ -32,17 +34,46 @@ def search(records, query):
                   key=lambda r: (r['name'].casefold() != key, not r.get('station'), r['name'], r['id']))
 
 
-def resolve_station(store, value):
+def find_names(store, scope, query, lang=None):
+    query = query.strip()
+    if not query:
+        raise ValueError('请输入名称。')
+    if not store.info.get('name_index'):
+        records = store.station_records(query) if scope == 'station' else store.lines()
+        return search(records, query)
+    hits = store.name_hits(scope, query, lang=lang)
+    direct = []
+    if scope == 'station' and re.fullmatch('[nw][0-9]{1,18}', query.lower()):
+        direct = [r for r in store.station_records(query, exact=True, lang=lang)
+                  if r['id'] == query.lower()]
+    if scope == 'line' and re.fullmatch('r?[0-9]{1,18}', query):
+        rid = int(query.lstrip('r'))
+        tags = store.nearby.relation_tags(rid)
+        if tags.get('type') in ('route', 'route_master', 'railway'):
+            record = store.line_record(rid, tags)
+            if lang:
+                record['display_name'] = display(labels(tags), lang, record['name'])
+            direct = [record]
+    if direct:
+        direct[0].update(matched_tag='id', matched_name=query, match_type='exact')
+        hits = direct + [h for h in hits if h['id'] != direct[0]['id']]
+    return hits
+
+
+def resolve_station(store, value, lang=None):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('请指定站名、要素 ID 或 WGS84 坐标。')
     key = value.strip().casefold()
-    records = list(store.station_records(key, exact=True))
+    records = list(store.station_records(key, exact=True, lang=lang))
     for r in records:
         if key == r['id']:
             return r
     candidates = [r for r in search(records, key) if r['name'].casefold() == key]
     if not candidates:
-        raise QueryError('station_not_found', f'找不到车站：{value}', candidates=search(store.station_records(key), key)[:10])
+        candidates = store.name_hits('station', value, exact=True, lang=lang)
+    if not candidates:
+        raise QueryError('station_not_found', f'找不到车站：{value}',
+                         candidates=find_names(store, 'station', value, lang)[:10])
     # 同一 stop_area 内优先使用车站中心，不凭同名合并不同车站。
     groups = {}
     for record in candidates:
@@ -53,7 +84,7 @@ def resolve_station(store, value):
     return next(iter(groups.values()))
 
 
-def resolve_point(store, value):
+def resolve_point(store, value, lang=None):
     """保留含逗号的站名，数字对和 JSON 数组按坐标解析。"""
     message = '坐标应为 WGS84 纬度,经度，纬度范围 [-90,90]，经度范围 [-180,180]。'
     if isinstance(value, str) and ',' in value:
@@ -62,10 +93,10 @@ def resolve_point(store, value):
             value = [float(part) for part in parts]
         except ValueError:
             if any(char.isalpha() for char in value):
-                return resolve_station(store, value)
+                return resolve_station(store, value, lang)
             raise QueryError('invalid_coordinate', message) from None
     if not isinstance(value, list):
-        return resolve_station(store, value)
+        return resolve_station(store, value, lang)
     if (len(value) != 2 or any(type(x) not in (int, float) for x in value)
             or not -90 <= value[0] <= 90 or not -180 <= value[1] <= 180):
         raise QueryError('invalid_coordinate', message)
@@ -75,7 +106,8 @@ def resolve_point(store, value):
 
 
 class Network:
-    def __init__(self, store):
+    def __init__(self, store, lang=None):
+        self.lang = lang
         self.store = store
         self.planner = ConnectionPlanner(store.ways, store.coords, store.metadata, store.node_ways)
         self.index = store.nearby
@@ -112,12 +144,16 @@ class Network:
         if not text.strip():
             raise ValueError('线路名称或 ref 不能为空。')
         matches = list(self.store.lines(exact=text, field=field))
+        if not matches and field is None:
+            matches = self.store.name_hits('line', text, exact=True)
         if len(matches) > 1:
             raise QueryError('ambiguous_line', '请在原选项中用 r<关系ID> 指定线路。',
                              selector=token, candidates=matches[:20])
         if matches:
             return self.relation_tracks(matches[0]['id'], token)
         ways = self.store.named_ways(text, field)
+        if not ways and field is None:
+            ways = {r['id'] for r in self.store.name_hits('way', text, exact=True)}
         if not ways:
             raise QueryError('line_not_found', f'找不到线路：{token}', selector=token)
         return ways
@@ -143,12 +179,16 @@ class Network:
             if metres <= radius:
                 rows.append((metres, wid, projected, tags))
         rows.sort(key=lambda row: row[:2])
-        return dict(point=point, radius_m=radius, total=len(rows), results=[
+        results = [
             dict(way_id=wid, offset_m=round(metres, 1), snapped_point=projected,
                  name=tags.get('name'), ref=tags.get('ref'), mode=tags.get('railway'),
                  usage=tags.get('usage'), service=tags.get('service'), oneway=tags.get('oneway'),
                  highspeed=tags.get('highspeed'), maxspeed=tags.get('maxspeed'))
-            for metres, wid, projected, tags in rows[:limit]])
+            for metres, wid, projected, tags in rows[:limit]]
+        if self.lang:
+            for row, (_, _, _, tags) in zip(results, rows):
+                row['display_name'] = display(labels(tags), self.lang, row['name'] or row['ref'])
+        return dict(point=point, radius_m=radius, total=len(rows), results=results)
 
     def line_set(self, names):
         if isinstance(names, str):
@@ -169,7 +209,7 @@ class Network:
         via = leg.get('via', [])
         if not isinstance(via, list) or len(via) > 50:
             raise ValueError('via 应为最多 50 个车站或坐标的数组。')
-        stops = [resolve_point(self.store, v) for v in [leg.get('from'), *via, leg.get('to')]]
+        stops = [resolve_point(self.store, v, self.lang) for v in [leg.get('from'), *via, leg.get('to')]]
         mode = leg.get('mode')
         if mode not in (None, 'rail', 'subway', 'light_rail', 'monorail'):
             raise ValueError('未知轨道类型。')
@@ -202,7 +242,7 @@ class Network:
             if with_meta:
                 track['meta'] = self.index.track_meta(item['way_id'])
             items.append(track)
-        summary = dict(name=' → '.join(s['name'] for s in stops), mode=graph.mode, path=path, stations=stops)
+        summary = dict(name=' → '.join(s.get('display_name', s['name']) for s in stops), mode=graph.mode, path=path, stations=stops)
         if diagnostics:
             summary['diagnostics'] = dict(
                 prepare_ms=round((ready - started) * 1000, 2), search_ms=round((finished - ready) * 1000, 2),

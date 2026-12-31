@@ -8,10 +8,12 @@ import zlib
 if __package__:
     from .index_store import connect, metadata_from
     from .nearby import NearbyIndex
+    from .osm_names import display, lookup
     from .stations import StationIndex
 else:
     from index_store import connect, metadata_from
     from nearby import NearbyIndex
+    from osm_names import display, lookup
     from stations import StationIndex
 
 
@@ -90,23 +92,60 @@ class RailStore(AbstractContextManager):
     def parents(self, key):
         return [row[0] for row in self.db.execute('SELECT parent FROM parents WHERE kind=? AND child=?', key)]
 
-    def station_records(self, query, exact=False):
+    def station_record(self, kind, ref, raw, lang=None):
+        feature = json.loads(raw)
+        if not feature.get('name') or not feature.get('rail'):
+            return None
+        record = dict(id=f'{kind}{ref}', name=feature['name'], point=feature['coords'],
+                      stop_area=feature.get('stop_area'), station=bool(feature.get('station_node')),
+                      stop=bool(feature.get('stop_position')))
+        if lang:
+            group = feature.get('name_set')
+            pairs = json.loads(self.one('SELECT labels FROM name_sets WHERE id=?', group)[0]) if group else []
+            record['display_name'] = display(pairs, lang, record['name'])
+        return record
+
+    def station_records(self, query, exact=False, lang=None):
         key = query.strip().casefold()
         sql = 'SELECT kind,ref,feature FROM stations WHERE '
-        if exact:
-            sql += 'folded=?'
-        else:
-            sql += 'instr(folded,?)>0'
+        sql += 'folded=?' if exact else 'instr(folded,?)>0'
         params = [key]
         if key[:1] in ('n', 'w', 'r') and key[1:].isascii() and key[1:].isdigit() and len(key) <= 19:
             sql += ' OR (kind=? AND ref=?)'
             params.extend((key[0], int(key[1:])))
-        for kind, ref, raw in self.db.execute(sql + ' ORDER BY id', params):
-            feature = json.loads(raw)
-            if feature.get('name') and feature.get('rail'):
-                yield dict(id=f'{kind}{ref}', name=feature['name'], point=feature['coords'],
-                           stop_area=feature.get('stop_area'), station=bool(feature.get('station_node')),
-                           stop=bool(feature.get('stop_position')))
+        for row in self.db.execute(sql + ' ORDER BY id', params):
+            record = self.station_record(*row, lang=lang)
+            if record:
+                yield record
+
+    def name_hits(self, scope, query, exact=False, lang=None):
+        if not self.info.get('name_index'):
+            return []
+        hits = []
+        for ident, pairs, score, info in lookup(self.db, scope, query, exact):
+            if scope == 'station':
+                row = self.one('SELECT kind,ref,feature FROM stations WHERE id=?', ident)
+                record = self.station_record(*row)
+                if not record:
+                    continue
+            elif scope == 'line':
+                tags = self.nearby.relation_tags(ident)
+                record = self.line_record(ident, tags)
+            else:
+                record = {'id': ident}
+            if lang and scope != 'way':
+                record['display_name'] = display(pairs, lang, record['name'])
+            hits.append((score, dict(record, **info)))
+        hits.sort(key=lambda h: (h[0], not h[1].get('station'), h[1].get('name', ''), h[1]['id']))
+        if exact and hits:
+            # 同级候选只按匹配质量筛选，保留不同站点供消歧。
+            hits = [h for h in hits if h[0] == hits[0][0]]
+        return [record for _, record in hits]
+
+    @staticmethod
+    def line_record(rid, tags):
+        return {'id': rid, 'name': tags.get('name') or tags.get('ref') or str(rid),
+                'from': tags.get('from'), 'to': tags.get('to'), 'ref': tags.get('ref')}
 
     def lines(self, exact=None, field=None):
         for rid, raw in self.db.execute('SELECT id,tags FROM relations'):
@@ -117,8 +156,7 @@ class RailStore(AbstractContextManager):
                 if exact not in values:
                     continue
             if tags.get('type') in ('route', 'route_master', 'railway'):
-                yield {'id': rid, 'name': tags.get('name') or tags.get('ref') or str(rid),
-                       'from': tags.get('from'), 'to': tags.get('to'), 'ref': tags.get('ref')}
+                yield self.line_record(rid, tags)
 
     def named_ways(self, name, field=None):
         if field == 'ref':

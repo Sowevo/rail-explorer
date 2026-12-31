@@ -4,6 +4,7 @@ import math
 from index_store import resolve_index, database_path
 from rail_store import RailStore, RailStations
 from geocoding import Geocoder
+from routing import find_names
 from connection import ConnectionPlanner
 from urllib.error import HTTPError, URLError
 from diagnostics import configure_logging, record_diagnostic
@@ -161,6 +162,44 @@ def nearby_elements():
     result = nearby_index.query(lat, lon, radius)
     result['relations_available'] = True
     return jsonify(result)
+
+
+@app.get('/stations/search')
+def local_search():
+    query = request.args.get('q', '').strip()
+    scope = request.args.get('scope', 'station')
+    if not 1 <= len(query) <= 200 or scope not in ('station', 'line'):
+        return jsonify(error='请输入车站或线路名称。'), 400
+    results, seen = [], set()
+    for record in find_names(store, scope, query, request.args.get('lang')):
+        title = record.get('display_name', record['name'])
+        if title != record['name']:
+            title += ' · ' + record['name']
+        if scope == 'station':
+            key = record.get('stop_area') or record['id']
+            if key in seen:
+                continue
+            seen.add(key)
+            lat, lon = record['point']
+            results.append(dict(name=title, lat=lat, lon=lon, id=record['id']))
+        else:
+            ids = nearby_index.relation_way_ids(record['id'])
+            if not ids:
+                continue
+            # 地图只需定位范围，不把全线几何发给浏览器。
+            bounds = []
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ','.join('?' for _ in chunk)
+                bounds.extend(store.db.execute('SELECT south,west,north,east FROM way_bounds '
+                                               f'WHERE id IN ({marks})', chunk))
+            south, west, north, east = zip(*bounds)
+            results.append(dict(name=f"{title} · r{record['id']}", id=record['id'],
+                                bounds=[[min(south), min(west)], [max(north), max(east)]],
+                                lat=(min(south) + max(north)) / 2, lon=(min(west) + max(east)) / 2))
+        if len(results) >= 10:
+            break
+    return jsonify(results=results)
 
 
 @app.route('/geocode')

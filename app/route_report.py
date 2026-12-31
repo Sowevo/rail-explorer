@@ -6,8 +6,10 @@ from xml.etree import ElementTree as ET
 
 if __package__:
     from .stations import distance
+    from .osm_names import display, labels
 else:
     from stations import distance
+    from osm_names import display, labels
 
 
 def length(coords):
@@ -36,7 +38,8 @@ def overlap(planner, spans):
     return repeated, reverse
 
 
-def report(summary, items, planner, details):
+def report(summary, items, planner, details, lang=None):
+    translations = {}
     totals, runs, spans = {}, [], defaultdict(list)
     total = 0.0
     previous_speed = None
@@ -46,6 +49,8 @@ def report(summary, items, planner, details):
         wid = item['way_id']
         tags = planner.metadata[wid]['tags']
         name = tags.get('name') or tags.get('ref') or None
+        if lang and translations.get(name, name) == name:
+            translations[name] = display(labels(tags), lang, name)
         metres = length(track['coords'])
         total += metres
         totals[name] = totals.get(name, 0) + metres
@@ -92,6 +97,10 @@ def report(summary, items, planner, details):
                                alerts=alerts, large_offsets=offsets))
     if details:
         summary['line_sequence'] = [dict(name=r['name'], distance_m=round(r['distance_m'], 1)) for r in runs]
+
+    if lang:
+        for row in summary['lines'] + summary.get('line_sequence', []):
+            row['display_name'] = translations[row['name']]
 
 
 def segments(tracks):

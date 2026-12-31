@@ -334,6 +334,9 @@
       onAdd: function() {
         const box = L.DomUtil.create('div', 'place-search');
         box.innerHTML = '<form id="place-form"><div class="input-group input-group-sm">' +
+          '<select aria-label="搜索范围" class="form-select flex-grow-0" style="width:7em">' +
+          '<option value="online">在线地点</option><option value="station">本地车站</option>' +
+          '<option value="line">本地线路</option></select>' +
           '<input id="place-query" class="form-control" aria-label="搜索地点" placeholder="城市、车站、机场或地址" maxlength="200" autocomplete="off" required>' +
           '<button class="btn btn-primary" type="submit" data-tooltip="搜索地点" aria-label="搜索地点"><i class="bi bi-search" aria-hidden="true"></i></button></div></form>' +
           '<div id="place-history" hidden></div>' +
@@ -345,6 +348,13 @@
         const historyKey = 'rail.placeSearchHistory.v1';
         const historyPanel = box.querySelector('#place-history');
         const searchInput = box.querySelector('input');
+        const scope = box.querySelector('select');
+        scope.onchange = () => {
+          hideHistory();
+          box.querySelector('#place-results').replaceChildren();
+          box.querySelector('#place-status').textContent = '';
+          searchInput.placeholder = scope.value === 'online' ? '城市、车站、机场或地址' : '任意语言名称或编号';
+        };
         let activePlaceItem = null;
         let restoringSearchFocus = false;
         function selectPlaceItem(item) {
@@ -370,7 +380,7 @@
           box.querySelector('#place-results').style.display = '';
         }
         function showHistory() {
-          if (searchInput.disabled || restoringSearchFocus) return;
+          if (scope.value !== 'online' || searchInput.disabled || restoringSearchFocus) return;
           selectPlaceItem(null);
           const query = searchInput.value.trim().toLocaleLowerCase();
           const matches = history.filter(value => value.toLocaleLowerCase().includes(query));
@@ -434,15 +444,18 @@
           const query = input.value.trim();
           if (!query || button.disabled) return;
           hideHistory();
-          input.disabled = button.disabled = true;
+          scope.disabled = input.disabled = button.disabled = true;
           results.replaceChildren();
           status.classList.remove('text-danger');
           status.textContent = '正在搜索地点…';
           try {
-            const response = await fetch(`/geocode?q=${encodeURIComponent(query)}`);
+            const local = scope.value !== 'online';
+            const params = new URLSearchParams({q:query, scope:scope.value, lang:navigator.language,
+              dataset_version:{{ dataset_version | tojson }}});
+            const response = await fetch(local ? `/stations/search?${params}` : `/geocode?q=${encodeURIComponent(query)}`);
             const data = await response.json();
             if (!response.ok) throw new Error(data.error || '地点搜索失败。');
-            if (data.results.length) {
+            if (!local && data.results.length) {
               history = [query, ...history.filter(value => value.toLocaleLowerCase() !== query.toLocaleLowerCase())].slice(0, 10);
               persistHistory();
             }
@@ -458,6 +471,11 @@
                 if (place.bounds) map.fitBounds(place.bounds, {padding:[30,30], maxZoom:17});
                 else map.setView([place.lat, place.lon], 16);
                 if (placeMarker) map.removeLayer(placeMarker);
+                if (local && scope.value === 'line') {
+                  status.textContent = '';
+                  results.replaceChildren();
+                  return;
+                }
                 const label = document.createElement('span');
                 label.textContent = place.name;
                 placeMarker = L.circleMarker([place.lat, place.lon], {
@@ -472,7 +490,7 @@
             status.classList.add('text-danger');
             status.textContent = error.message || '地点搜索失败，请重试。';
           } finally {
-            input.disabled = button.disabled = false;
+            scope.disabled = input.disabled = button.disabled = false;
             restoringSearchFocus = true;
             input.focus({preventScroll:true});
             restoringSearchFocus = false;

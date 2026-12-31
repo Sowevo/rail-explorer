@@ -9,8 +9,10 @@ import zlib
 from uuid import uuid4
 
 if __package__:
+    from .osm_names import NameIndex
     from .stations import distance
 else:
+    from osm_names import NameIndex
     from stations import distance
 
 INDEX_FORMAT = 2
@@ -84,6 +86,11 @@ def read_metadata(directory):
 def validate_index(directory):
     with closing(connect(directory)) as db:
         data = metadata_from(db)
+        if data.get('name_index'):
+            groups = db.execute('SELECT count(*) FROM name_sets').fetchone()[0]
+            if groups != data.get('name_groups') or (groups and not db.execute(
+                    'SELECT 1 FROM name_keys LIMIT 1').fetchone()):
+                raise ValueError('名称索引为空或记录数不符。')
         if db.execute('PRAGMA quick_check').fetchone() != ('ok',):
             raise ValueError('SQLite 完整性检查未通过。')
         counts = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
@@ -121,6 +128,7 @@ def populate(db, way_to_nodes, node_coords, node_to_ways, way_to_meta, relations
                    ((n, round(lat * 1e7), round(lon * 1e7),
                      next(iter(node_to_ways[n])) if len(node_to_ways[n]) == 1 else encode(sorted(node_to_ways[n])))
                     for n, (lat, lon) in node_coords.items()))
+    names = NameIndex()
     features = stations['features']
     stops = {ref for (kind, ref) in features if kind == 'n'}
     for wid, nodes in way_to_nodes.items():
@@ -128,6 +136,7 @@ def populate(db, way_to_nodes, node_coords, node_to_ways, way_to_meta, relations
             raise ValueError(f'轨道 {wid} 缺少完整节点。')
         meta = way_to_meta[wid].copy()
         meta.pop('nodes', None)
+        names.add('way', wid, meta.get('tags', {}), meta.get('name'))
         parts = list(segments(nodes, node_coords, node_to_ways, stops))
         db.execute('INSERT INTO ways VALUES (?,?,?,?,?,?)',
                    (wid, meta.get('name'), meta.get('ref'), encode(nodes),
@@ -135,6 +144,8 @@ def populate(db, way_to_nodes, node_coords, node_to_ways, way_to_meta, relations
         lat, lon = zip(*(node_coords[n] for n in nodes))
         db.execute('INSERT INTO way_bounds VALUES (?,?,?,?,?)', (wid, min(lat), max(lat), min(lon), max(lon)))
     for rid, relation in relations.items():
+        if relation['tags'].get('type') in ('route', 'route_master', 'railway'):
+            names.add('line', rid, relation['tags'])
         db.execute('INSERT INTO relations VALUES (?,?,?)',
                    (rid, encode(relation['tags']), zlib.compress(encode(relation['members']).encode(), 3)))
         db.executemany('INSERT OR IGNORE INTO parents VALUES (?,?,?)',
@@ -142,6 +153,12 @@ def populate(db, way_to_nodes, node_coords, node_to_ways, way_to_meta, relations
                         (m['type'] == 'w' and m['ref'] in way_to_nodes) or
                         (m['type'] == 'r' and m['ref'] in relations)))
     for i, ((kind, ref), feature) in enumerate(features.items(), 1):
+        feature = feature.copy()
+        tags = feature.pop('name_tags', {})
+        area = feature.pop('area_names', {})
+        group = names.add('station', i, tags, feature['name'], area)
+        if group:
+            feature['name_set'] = group
         lat, lon = feature['coords']
         db.execute('INSERT INTO stations VALUES (?,?,?,?,?)',
                    (i, kind, ref, feature['name'].casefold(), encode(feature)))
@@ -162,7 +179,8 @@ def populate(db, way_to_nodes, node_coords, node_to_ways, way_to_meta, relations
     ).fetchone()
     counts = dict(nodes=len(node_coords), ways=len(way_to_nodes), relations=len(relations),
                   stations=len(features), map_points=len(points))
-    info = dict(metadata, index_format=INDEX_FORMAT, counts=counts, dataset_version=uuid4().hex,
+    names.write(db)
+    info = dict(metadata, name_index=1, name_groups=len(names.groups), index_format=INDEX_FORMAT, counts=counts, dataset_version=uuid4().hex,
                 map_bounds=[[south, west], [north, east]])
     db.executemany('INSERT INTO metadata VALUES (?,?)', ((k, encode(v)) for k, v in info.items()))
 

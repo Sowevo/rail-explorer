@@ -13,12 +13,12 @@ from xml.etree import ElementTree
 
 if __package__:
     from .index_store import database_path, read_metadata, resolve_index, validate_index
-    from .routing import Network, QueryError, search
+    from .routing import Network, QueryError, find_names
     from .rail_store import RailStore
     from .route_report import report, geojson, gpx
 else:
     from index_store import database_path, read_metadata, resolve_index, validate_index
-    from routing import Network, QueryError, search
+    from routing import Network, QueryError, find_names
     from rail_store import RailStore
     from route_report import report, geojson, gpx
 
@@ -38,6 +38,8 @@ def parser():
             data.add_argument('--db', type=Path, help='指定单个只读 SQLite 文件')
         p.add_argument('--region', choices=(*REGIONS, 'custom'), help='未显式指定目录时按地区隔离')
         p.add_argument('--json', action='store_true', help='明确使用默认 JSON 格式')
+        if name in ('station', 'line', 'nearby', 'route', 'build', 'batch'):
+            p.add_argument('--lang', help='首选显示语言，如 en、ja、zh-Hant。搜索始终匹配所有已收录名称')
         return p
 
     index = command('index', '用本地 PBF、URL 或地区最新数据建立索引')
@@ -184,15 +186,14 @@ def query(args, store, directory, region, spec):
         return dict(result, counts=validate_index(directory), index_format=metadata['index_format'])
     if args.command in ('index', 'info'):
         return dict(result, directory=str(database_path(directory).parent), database=str(database_path(directory)),
-                    index_format=metadata['index_format'], counts=metadata['counts'])
+                    index_format=metadata['index_format'], counts=metadata['counts'], name_index=metadata.get('name_index', 0))
     if args.command in ('station', 'line'):
         if not 1 <= args.limit <= 100:
             raise ValueError('limit 应为 1 至 100。')
-        records = store.station_records(args.query) if args.command == 'station' else store.lines()
-        found = search(records, args.query)
+        found = find_names(store, args.command, args.query, args.lang)
         return dict(result, total=len(found), results=found[:args.limit])
     if args.command == 'nearby':
-        rows = Network(store).nearby(args.point, args.radius, args.mode, args.limit, args.avoid_service)
+        rows = Network(store, args.lang).nearby(args.point, args.radius, args.mode, args.limit, args.avoid_service)
         return dict(result, **rows)
     if args.command == 'batch':
         if args.input == '-':
@@ -226,7 +227,7 @@ def batch_queries(stream, args, store, result):
 def journey(args, store, result, spec):
     start = time.perf_counter()
     output = getattr(args, 'output', None)
-    network = Network(store)
+    network = Network(store, args.lang)
     legs, tracks = [], []
     for index, leg in enumerate(spec['legs']):
         try:
@@ -235,7 +236,7 @@ def journey(args, store, result, spec):
         except QueryError as error:
             error.details['leg'] = index + 1
             raise
-        report(summary, items, network.planner, args.details)
+        report(summary, items, network.planner, args.details, args.lang)
         if not args.details:
             del summary['path']
         legs.append(summary)

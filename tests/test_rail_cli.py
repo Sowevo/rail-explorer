@@ -27,15 +27,20 @@ class RailCliTests(unittest.TestCase):
             for nid, lon, name in [(1, 120, '起点'), (2, 120.01, '途经'), (3, 120.02, '终点'),
                                    (4, 120.03, '同名'), (5, 120.04, '同名'), (6, 120.005, '中间'),
                                    (7, 120.05, '孤站')]:
-                writer.add_node(osmium.osm.mutable.Node(id=nid, location=(lon, 30),
-                                                       tags={'railway': 'station', 'name': name}))
+                tags = {'railway': 'station', 'name': name}
+                if nid == 1:
+                    tags.update({'name:en': 'Zürich West', 'name:ja': 'ニシ', 'alt_name': '甲站;乙站',
+                                 'old_name': '旧站', 'name:zh-Hant': '西車站'})
+                if nid in (4, 5):
+                    tags['name:en'] = 'Shared'
+                writer.add_node(osmium.osm.mutable.Node(id=nid, location=(lon, 30), tags=tags))
             for wid, nodes in [(10, [1, 2]), (20, [2, 3]), (30, [4, 5]), (40, [5, 7])]:
-                tags = {'railway': 'rail', 'name': '甲线', 'colour': '#003685'}
+                tags = {'railway': 'rail', 'name': '甲线', 'colour': '#003685', 'name:en': 'Railway A'}
                 if wid == 20:
                     tags['oneway'] = 'yes'
                 writer.add_way(osmium.osm.mutable.Way(id=wid, nodes=nodes, tags=tags))
             writer.add_relation(osmium.osm.mutable.Relation(id=100, members=[('w', 10, ''), ('w', 20, '')],
-                tags={'type': 'route', 'route': 'train', 'name': '测试线', 'ref': '007'}))
+                tags={'type': 'route', 'route': 'train', 'name': '测试线', 'ref': '007', 'name:en': 'Test–Rail', 'alt_name': '别称'}))
         cls.invoke('index', str(pbf))
 
     @classmethod
@@ -64,6 +69,25 @@ class RailCliTests(unittest.TestCase):
         self.assertEqual(self.invoke('info')['index_format'], 2)
         self.assertEqual(self.invoke('station', '同名', '--limit', '1')['total'], 2)
         self.assertEqual(self.invoke('line', '测试')['results'][0]['id'], 100)
+
+    def test_localized_names(self):
+        self.assertEqual(self.invoke('info')['name_index'], 1)
+        for query in ['zurich  west', 'ＺＵＲＩＣＨ WEST', 'にし', '乙站', '旧站']:
+            hit = self.invoke('station', query, '--lang', 'zh-Hant-HK')['results'][0]
+            self.assertEqual((hit['id'], hit['display_name']), ('n1', '西車站'))
+        self.assertEqual(self.invoke('station', '西车站')['total'], 0)
+        self.assertEqual(self.invoke('station', 'n1', '--lang', 'en')['results'][0]['display_name'], 'Zürich West')
+        self.assertEqual(self.invoke('line', 'test-rail')['results'][0]['matched_tag'], 'name:en')
+        self.assertEqual(self.invoke('line', '别称', '--lang', 'en')['results'][0]['display_name'], 'Test–Rail')
+        self.assertEqual(self.invoke('route', '--from', 'Shared', '--to', '终点', ok=False)['code'],
+                         'ambiguous_station')
+        data = self.invoke('route', '--from', 'Zurich West', '--via', '途经', '--to', '终点',
+                           '--line', 'Test-Rail', '--prefer-line', 'Railway A', '--lang', 'en')
+        self.assertEqual(data['legs'][0]['lines'][0]['display_name'], 'Railway A')
+        self.assertEqual(data['legs'][0]['stations'][0]['match_type'], 'normalized')
+        self.assertEqual(self.invoke('nearby', '--point', 'にし', '--lang', 'en')['results'][0]['display_name'],
+                         'Railway A')
+        self.invoke('route', '--from', '起点', '--to', '终点', '--avoid-line', '别称', ok=False)
 
     def test_via_and_projection(self):
         for option in [('--relation-id', '100'), ('--line', '甲线'), ('--line', '测试线')]:

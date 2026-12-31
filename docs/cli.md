@@ -56,9 +56,23 @@ rail build journey.json
 rail build journey.json --details -o journey.kml
 ```
 
-示例只表达乘车意图。站名、线路及其关联取决于本地数据。搜索允许子串，用车站规划时要求精确名称或站点 ID（如 n413828077）。同名站点按 stop_area 分组，无法唯一确定时返回候选。线路约束可选 line 或 relation_id（关系数字 ID），两者互斥。换乘必须拆段。单段命令的 --via 可重复。最多 100 段，每段最多 50 个途经点。
+示例只表达乘车意图。站名、线路及其关联取决于本地数据。搜索允许子串，用车站规划时要求完整名称、完整别名或站点 ID（如 n413828077）。同名站点按 stop_area 分组，无法唯一确定时返回候选。线路约束可选 line 或 relation_id（关系数字 ID），两者互斥。换乘必须拆段。单段命令的 --via 可重复。最多 100 段，每段最多 50 个途经点。
 
 除 batch 外，参数解析成功后 stdout 默认输出一个 JSON 对象，也接受 --json。--help 和参数格式错误使用 argparse 的文本提示。退出码 0 表示成功，1 表示业务或文件错误，2 表示命令行语法错误。业务错误包含 code 和 error，部分提供 candidates 和从 1 开始的 leg。成功结果中 distance_m 单位为米，point 为 [纬度, 经度]，offset_m 为站点到轨道的距离。--details 增加有序轨道和 span（从 0 开始的轨道节点位置，小数为插值）。省略 -o 仅预览。输出文件不会覆盖。
+
+## 多语言名称（0.2.0a9 起）
+
+用 `rail info --db rail.db` 检查 `name_index`。值为 1 时可搜索车站、站区和线路的 OSM 原名、多语言名称及别名，包括 name:en、name:ja、official_name、short_name、alt_name、loc_name、int_name、old_name 等。旧版 SQLite v2 库仍可查询原名，需换用新库或从 PBF 重建才能启用多语言索引。网页搜索框可切换在线地点、本地车站和本地线路，本地搜索按浏览器语言显示。
+
+```sh
+rail station "Guangzhou South" --db rail.db --lang en
+rail line "京滬高速鉄道" --db rail.db --lang en
+rail route --from Beijingnan --to 上海虹橋 --mode rail --line "京滬高速鉄道" --db rail.db --lang en
+```
+
+- `--lang` 只控制显示，搜索所有收录语言。优先用对应的 name 标签，缺少时依次回退到更通用的语言和原名。保留原始 name，显示名见 display_name。没有机器翻译或简繁转换，例中的上海虹橋来自 name:zh-Hant。
+- 名称命中时，matched_name、matched_tag 和 match_type 表示匹配文字、OSM 标签和方式。exact 忽略大小写，normalized 还处理全半角、连续空白、常见横线、拉丁重音和平片假名。substring 仅供搜索。旧名可能已经停用，请核对坐标与方向。
+- 寻路接受完整名称和别名，线路约束也可匹配轨道别名。优先核对 ID，特别是多个站台共用站区名称时。显式 `name:`、`ref:` 仍按原始字段匹配。
 
 ## 附近轨道与线路偏好
 
@@ -75,7 +89,7 @@ rail route --region china --from 广州南 --to n5369745039 --mode rail --prefer
 
 | 输入示例 | 解释 |
 |---|---|
-| `京津城际线` | 精确匹配名称或 ref，先查 Relation，再查 Way |
+| `京津城际线` | 匹配完整名称、别名或原始 ref，先查 Relation，再查 Way |
 | `3010` | 纯数字按 ref 查找，不作为 OSM 对象 ID |
 | `r6148942` | 小写 r 加 Relation ID，展开本地轨道成员及子关系 |
 | `w845559692` | 小写 w 加 Way ID，只代表这一条轨道片段 |

@@ -2,11 +2,17 @@
 
 import osmium
 
+if __package__:
+    from .osm_names import name_tags
+else:
+    from osm_names import name_tags
+
 RAIL_MODES = {"train", "subway", "light_rail", "monorail", "tram"}
 
 
 def name(tags):
-    return tags.get("name") or tags.get("name:zh") or tags.get("name:ja") or tags.get("name:en", "")
+    return (tags.get('name') or tags.get('name:zh') or tags.get('name:ja') or tags.get('name:en')
+            or next((v for k, v in tags.items() if k.startswith('name:')), ''))
 
 
 def is_bus_only(tags):
@@ -41,6 +47,8 @@ def assign_stop_areas(features, relations):
         rid = next(iter(area_ids))
         feature = features[key]
         feature['stop_area'] = rid
+        # stop_area 不一定包含轨道，可能不会出现在最终的线路关系表中。
+        feature['area_names'] = name_tags(relations[rid]['tags'])
         station_name = name(relations[rid]['tags'])
         if station_name:
             feature['name'] = station_name
@@ -55,14 +63,14 @@ class Features(osmium.SimpleHandler):
     def node(self, node):
         if node.location.valid():
             tags = dict(node.tags)
-            self.features[("n", node.id)] = {"name": name(tags), "rail": is_rail(tags), "bus_only": is_bus_only(tags),
+            self.features[("n", node.id)] = {"name": name(tags), "name_tags": name_tags(tags), "rail": is_rail(tags), "bus_only": is_bus_only(tags),
                                             "coords": (node.location.lat, node.location.lon),
                                             'station_node': is_station(tags),
                                             'stop_position': tags.get('public_transport') == 'stop_position' or tags.get('railway') == 'stop'}
 
     def way(self, way):
         tags = dict(way.tags)
-        self.features[("w", way.id)] = {"name": name(tags), "rail": is_rail(tags), "bus_only": is_bus_only(tags),
+        self.features[("w", way.id)] = {"name": name(tags), "name_tags": name_tags(tags), "rail": is_rail(tags), "bus_only": is_bus_only(tags),
                                        "station_node": is_station(tags)}
         self.way_nodes[way.id] = [node.ref for node in way.nodes]
 

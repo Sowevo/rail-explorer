@@ -24,7 +24,11 @@ class DataApiTests(unittest.TestCase):
             'way_to_meta': {1:{'name':'测试', 'tags':{'name':'测试','railway':'rail'}}, 2:{'tags':{}}},
         }
         from index_store import build_database
-        build_database(cls.directory.name, **fixtures, relations={}, stations={'features': {}, 'routes': {}})
+        relations = {22: dict(id=22, tags={'type': 'route', 'route': 'train', 'name': '甲线', 'name:en': 'Alpha'},
+                              members=[dict(type='w', ref=1, role='')])}
+        features = {('n', 10): dict(name='甲站', rail=True, coords=(35, 139), station_node=True,
+                                    area_names={'name:en': 'West Station'})}
+        build_database(cls.directory.name, **fixtures, relations=relations, stations={'features': features, 'routes': {}})
         spec = importlib.util.spec_from_file_location('rail_data_test_app', APP_DIR / 'app.py')
         cls.module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = cls.module
@@ -42,6 +46,16 @@ class DataApiTests(unittest.TestCase):
         sys.modules.pop(cls.module.__name__, None)
         cls.module.store.close()
         cls.directory.cleanup()
+
+    def test_local_search(self):
+        for scope, query, name in [('station', 'West', '甲站'), ('line', 'Alpha', '甲线')]:
+            result = self.client.get('/stations/search', query_string=dict(
+                q=query, scope=scope, dataset_version=self.version, lang='en'))
+            self.assertEqual(result.status_code, 200)
+            hit = result.json['results'][0]
+            self.assertIn(name, hit['name'])
+            self.assertIn(query, hit['name'])
+            self.assertEqual('bounds' in hit, scope == 'line')
 
     def post(self, ids, version=None):
         return self.client.post('/track-data', json={
