@@ -136,7 +136,13 @@ class RailNearby(NearbyIndex):
         self.store = store
         self.ways, self.coords = store.ways, store.coords
         self.metadata, self.relations = store.metadata, store.relations
-        self.parents = Lookup(store.parents)
+        self.parents = Lookup(lru_cache(2048)(store.parents))
+        self.relation_tags = lru_cache(1024)(self._relation_tags)
+
+    def _relation_tags(self, rid):
+        # 配色不需要解压关系的全部成员。缓存跟随当前 SQLite 快照。
+        row = self.store.db.execute('SELECT tags FROM relations WHERE id=?', (rid,)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def candidates(self, lat, lon, radius):
         seen = set()

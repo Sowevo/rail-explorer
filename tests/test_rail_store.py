@@ -134,6 +134,23 @@ class RailStoreTests(unittest.TestCase):
             self.assertEqual([s['way_id'] for s in leg['stations']], [30, 30])
             self.assertEqual([s['nearest_way_id'] for s in leg['stations']], [10, 10])
 
+    def test_preview_skips_colours_and_export_only_reads_tags(self):
+        self.data['relations'][100]['tags']['colour'] = '#abcdef'
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            queries = []
+            store.db.set_trace_callback(queries.append)
+            network = Network(store)
+            spec = {'from': '甲', 'to': '乙'}
+            summary, items = network.leg(spec)
+            self.assertNotIn('meta', items[0])
+            self.assertFalse(any(' FROM parents' in q or ' FROM relations' in q for q in queries))
+            exported, tracks = network.leg(spec, with_meta=True)
+            self.assertEqual(summary, exported)
+            self.assertEqual(tracks[0]['meta']['relation_colours'], ['#abcdef'])
+            self.assertEqual(sum('SELECT tags FROM relations' in q for q in queries), 1)
+            self.assertFalse(any('members FROM relations' in q for q in queries))
+
     def test_spatial_and_relations(self):
         with RailStore(self.root) as store:
             self.assertEqual(store.nearby.query(35, 139, 100)['total'], 1)

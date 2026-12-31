@@ -160,7 +160,7 @@ def query(args, store, directory, region, spec):
     legs, tracks = [], []
     for index, leg in enumerate(spec['legs']):
         try:
-            summary, items = network.leg(leg)
+            summary, items = network.leg(leg, with_meta=bool(args.output))
         except QueryError as error:
             error.details['leg'] = index + 1
             raise
@@ -170,7 +170,8 @@ def query(args, store, directory, region, spec):
         if not args.details:
             del summary['path']
         legs.append(summary)
-        tracks.extend(dict(item, leg=index) for item in items)
+        if args.output:
+            tracks.extend(dict(item, leg=index) for item in items)
     if args.output:
         write_kml(args.output, legs, tracks, spec.get('title', '轨道行程'))
     warnings = ['基于 OSM 轨道和站点偏移推算，未核实车次、站台或调度。']

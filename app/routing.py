@@ -77,7 +77,7 @@ class Network:
             raise QueryError('line_not_found', f'找不到线路：{line}')
         return ways
 
-    def leg(self, leg):
+    def leg(self, leg, *, with_meta=False):
         if not isinstance(leg, dict) or set(leg) - {'from', 'to', 'via', 'line', 'relation_id', 'mode'}:
             raise ValueError('行程段格式错误或包含未知字段。')
         via = leg.get('via', [])
@@ -99,8 +99,10 @@ class Network:
                 station['nearest_way_id'] = options[0][1]
         items = []
         for item in path:
-            wid = item['way_id']
-            items.append(dict(coords=self.planner.line(item), meta=self.index.track_meta(wid)))
+            track = dict(coords=self.planner.line(item))
+            if with_meta:
+                track['meta'] = self.index.track_meta(item['way_id'])
+            items.append(track)
         return {'name': ' → '.join(s['name'] for s in stops), 'mode': graph.mode, 'path': path, 'stations': stops}, items
 
 

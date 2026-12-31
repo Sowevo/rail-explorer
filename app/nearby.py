@@ -62,6 +62,9 @@ class NearbyIndex:
             previous = current
         return best
 
+    def relation_tags(self, rid):
+        return self.relations.get(rid, {}).get('tags', {})
+
     @lru_cache(maxsize=100000)
     def track_meta(self, wid):
         """颜色只取线路关系及其线路父关系，不使用站点组等关系。"""
@@ -72,7 +75,7 @@ class NearbyIndex:
             if rid in visited:
                 continue
             visited.add(rid)
-            tags = self.relations.get(rid, {}).get('tags', {})
+            tags = self.relation_tags(rid)
             if tags.get('type') not in ('route', 'route_master'):
                 continue
             if (tags.get('route') or tags.get('route_master')) not in PASSENGER_ROUTES | {'railway'}:
