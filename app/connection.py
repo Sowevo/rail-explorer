@@ -3,7 +3,10 @@
 import heapq
 import itertools
 import math
-from stations import distance
+if __package__:
+    from .stations import distance
+else:
+    from stations import distance
 
 MAX_ROLLBACK = 10
 MAX_DISTANCE = 50000
@@ -132,8 +135,13 @@ class ConnectionPlanner:
 
     @staticmethod
     def project(points, point):
+        return ConnectionPlanner.projection(points, point)[1]
+
+    @staticmethod
+    def projection(points, point):
+        """同时返回轨道内的位置，供站点投影与网页连接预览共用。"""
         cosine, best = math.cos(math.radians(point[0])), None
-        for a, b in zip(points, points[1:]):
+        for i, (a, b) in enumerate(zip(points, points[1:])):
             dx, dy = (b[1] - a[1]) * cosine, b[0] - a[0]
             length = dx * dx + dy * dy
             if not length:
@@ -142,8 +150,8 @@ class ConnectionPlanner:
             projected = [a[i] + t * (b[i] - a[i]) for i in (0, 1)]
             metres = distance(point, projected)
             if best is None or metres < best[0]:
-                best = (metres, projected)
-        return best[1] if best else list(points[0])
+                best = (metres, projected, i + t)
+        return best if best else (distance(point, points[0]), list(points[0]), 0)
 
     def corridor(self, target):
         tags = self.metadata.get(target, {}).get('tags', {})

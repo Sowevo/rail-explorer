@@ -143,16 +143,20 @@ class NearbyIndex:
             result.append(item)
         return sorted(result, key=lambda item: (item['relation_type'] != 'route', item['id']))
 
-    def query(self, lat, lon, radius, limit=50):
+    def candidates(self, lat, lon, radius):
         dy = radius / 111195
         dx = dy / max(math.cos(math.radians(lat)), 1e-6)
-        hits = []
         for wid, south, north, west, east in self.bounds:
             if south > lat + dy or north < lat - dy:
                 continue
             if not any(west <= lon + shift + dx and east >= lon + shift - dx
                        for shift in (-360, 0, 360)):
                 continue
+            yield wid
+
+    def query(self, lat, lon, radius, limit=50):
+        hits = []
+        for wid in self.candidates(lat, lon, radius):
             distance = self.distance(wid, lat, lon)
             if distance <= radius:
                 hits.append((distance, wid))

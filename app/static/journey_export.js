@@ -9,7 +9,7 @@ function normalizedJourneyColour(value) {
   if (/^#[0-9a-f]{6}$/.test(key)) colour = key;
   else if (/^#[0-9a-f]{3}$/.test(key)) colour = '#' + [...key.slice(1)].map(c => c + c).join('');
   else if (key && !/^(inherit|initial|unset|revert|revert-layer|currentcolor)$/.test(key) &&
-      !key.includes('(') && CSS.supports('color', key)) {
+      !key.includes('(') && typeof CSS !== 'undefined' && CSS.supports('color', key)) {
     journeyColourContext ||= document.createElement('canvas').getContext('2d');
     journeyColourContext.fillStyle = '#1976d2';
     journeyColourContext.fillStyle = key;

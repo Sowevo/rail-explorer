@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rail-explorer"
+version = "0.1.0a1"
+description = "Offline OpenStreetMap railway track planning and KML export"
+requires-python = ">=3.10"
+dependencies = ["osmium==4.3.1", "tqdm==4.70.1", "quickjs-ng==0.18.0.2"]
+
+[project.scripts]
+rail = "rail_explorer.rail_cli:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "app/rail_cli.py", "app/routing.py", "app/connection.py", "app/stations.py",
+  "app/nearby.py", "app/index_store.py", "app/container_cli.py", "app/parse_osm.py",
+  "app/pbf_download.py", "app/station_index.py", "app/static/journey_export.js"
+]
+sources = { "app" = "rail_explorer" }

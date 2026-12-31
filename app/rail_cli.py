@@ -1,0 +1,178 @@
+"""Rail Explorer 命令行。标准输出只写 JSON，进度与诊断写入标准错误。"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import pickle
+import subprocess
+import sys
+import tempfile
+from xml.etree import ElementTree
+
+if __package__:
+    from .index_store import INDEX_FORMAT, read_metadata, resolve_index
+    from .routing import Network, QueryError, lines, load, search, stations
+    from .stations import distance
+else:
+    from index_store import INDEX_FORMAT, read_metadata, resolve_index
+    from routing import Network, QueryError, lines, load, search, stations
+    from stations import distance
+
+HERE = Path(__file__).resolve().parent
+REGIONS = ('china', 'japan')
+
+
+def parser():
+    cli = argparse.ArgumentParser(prog='rail', description='本地铁路轨迹草案与 KML 导出（默认 JSON）')
+    commands = cli.add_subparsers(dest='command', required=True)
+
+    def command(name, help_text):
+        p = commands.add_parser(name, help=help_text)
+        p.add_argument('--data-dir', type=Path, help='可信本地索引目录，默认 RAIL_DATA_DIR 或 ~/.cache/rail-explorer')
+        p.add_argument('--region', choices=(*REGIONS, 'custom'), help='未显式指定目录时按地区隔离')
+        p.add_argument('--json', action='store_true', help='明确使用默认 JSON 格式')
+        return p
+
+    index = command('index', '用本地 PBF、URL 或地区最新数据建立索引')
+    index.add_argument('source', nargs='?', help='省略时按 --region 下载中国或日本最新 PBF')
+    command('info', '读取本地索引版本')
+    for cmd, desc in [('station', '本地站名或要素 ID 搜索'), ('line', '本地线路关系搜索')]:
+        p = command(cmd, desc)
+        p.add_argument('query')
+        p.add_argument('--limit', type=int, default=20)
+    route = command('route', '单段轨迹草案')
+    route.add_argument('--from', dest='origin', required=True)
+    route.add_argument('--to', required=True)
+    route.add_argument('--via', action='append', default=[])
+    group = route.add_mutually_exclusive_group()
+    group.add_argument('--line')
+    group.add_argument('--relation-id', type=int)
+    route.add_argument('--mode', choices=['rail', 'subway', 'light_rail', 'monorail'])
+    build = command('build', '读取多段行程 JSON')
+    build.add_argument('file', help='JSON 文件路径或 -（标准输入）')
+    for p in (route, build):
+        p.add_argument('-o', '--output', type=Path, help='写入新的 .kml 文件，省略时仅预览')
+        p.add_argument('--details', action='store_true', help='返回具体 way_id 和保留区间')
+    return cli
+
+
+def specification(args):
+    if args.command == 'route':
+        leg = {'from': args.origin, 'to': args.to, 'via': args.via}
+        for field in ('line', 'relation_id', 'mode'):
+            if getattr(args, field) is not None:
+                leg[field] = getattr(args, field)
+        return {'legs': [leg]}
+    if args.command != 'build':
+        return {}
+    raw = sys.stdin.read() if args.file == '-' else Path(args.file).read_text(encoding='utf-8')
+    spec = json.loads(raw)
+    if not isinstance(spec, dict) or set(spec) - {'region', 'legs', 'title'}:
+        raise ValueError('行程仅接受 region、legs、title。')
+    if not isinstance(spec.get('legs'), list) or not 1 <= len(spec['legs']) <= 100:
+        raise ValueError('legs 必须是包含 1 至 100 段的数组。')
+    if not isinstance(spec.get('title', ''), str):
+        raise ValueError('title 应为字符串。')
+    if 'region' in spec and (spec['region'] not in (*REGIONS, 'custom') or
+                             args.region and args.region != spec['region']):
+        raise ValueError('地区无效或与命令行不一致。')
+    return spec
+
+
+def write_kml(target, legs, tracks, title):
+    if target.suffix.lower() != '.kml':
+        raise ValueError('输出文件必须以 .kml 结尾。')
+    # 共享网页导出器。只执行打包的静态源码，所有外部数据作为字符串参数传入。
+    from quickjs import Context, JSException
+    js = Context()
+    js.eval((HERE / 'static/journey_export.js').read_text(encoding='utf-8'))
+    render = js.eval("""(text, title) => {
+        const data = JSON.parse(text);
+        return journeyKml(data, 'all', data.legs.map(journeyColour), title);
+    }""")
+    try:
+        xml = render(json.dumps({'legs': legs, 'total_path_coords': tracks}), title)
+    except JSException as error:
+        raise ValueError(f'KML 导出失败：{error}') from error
+    ElementTree.fromstring(xml)
+    # 创建成功之前不暴露半个文件，也不覆盖用户的已有轨迹。
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp) / 'route.kml'
+        stage.write_text(xml, encoding='utf-8')
+        os.link(stage, target)
+
+
+def run(args):
+    spec = specification(args)
+    region = args.region or spec.get('region')
+    base = args.data_dir or os.environ.get('RAIL_DATA_DIR')
+    root = Path(base).expanduser() if base else Path.home() / '.cache' / 'rail-explorer' / (region or 'custom')
+    if args.command == 'index':
+        previous = read_metadata(resolve_index(root)).get('region')
+        if previous and previous != (region or 'custom'):
+            raise QueryError('region_mismatch', '目录中已有其他地区的数据，请指定独立目录。')
+        source = args.source
+        if not source:
+            if region not in REGIONS:
+                raise ValueError('请指定 PBF 或 --region china/japan。')
+            source = f'https://download.geofabrik.de/asia/{region}-latest.osm.pbf'
+        if sys.platform == 'win32':
+            raise ValueError('建索引使用 POSIX 文件锁，请使用 Linux、macOS 或 WSL。')
+        subprocess.run([sys.executable, str(HERE / 'container_cli.py'), 'index', source,
+                        '--region', region or 'custom'], env=dict(os.environ, RAIL_DATA_DIR=str(root.absolute())),
+                       stdout=sys.stderr, check=True)
+    directory = resolve_index(root)
+    if not (directory / 'way_to_nodes.pkl').is_file():
+        raise QueryError('missing_index', '未找到索引，请先执行 rail index。', directory=str(root))
+    metadata = read_metadata(directory)
+    if metadata and metadata.get('index_format') != INDEX_FORMAT:
+        raise ValueError('索引格式不兼容，请重新生成。')
+    if region and metadata.get('region') != region:
+        raise QueryError('region_mismatch', '本地索引地区与请求不符。')
+    result = dict(region=metadata.get('region'), data_date=metadata.get('data_date'))
+    if args.command in ('index', 'info'):
+        return dict(result, directory=str(directory), index_format=metadata.get('index_format'))
+    if args.command in ('station', 'line'):
+        if not 1 <= args.limit <= 100:
+            raise ValueError('limit 应为 1 至 100。')
+        records = stations(directory) if args.command == 'station' else lines(load(directory, 'relations'))
+        found = search(records, args.query)
+        return dict(result, total=len(found), results=found[:args.limit])
+    network = Network(directory)
+    legs, tracks = [], []
+    for index, leg in enumerate(spec['legs']):
+        try:
+            summary, items = network.leg(leg)
+        except QueryError as error:
+            error.details['leg'] = index + 1
+            raise
+        summary['distance_m'] = round(sum(distance(a, b) for item in items
+                                          for a, b in zip(item['coords'], item['coords'][1:])), 1)
+        summary['way_count'] = len(summary['path'])
+        if not args.details:
+            del summary['path']
+        legs.append(summary)
+        tracks.extend(dict(item, leg=index) for item in items)
+    if args.output:
+        write_kml(args.output, legs, tracks, spec.get('title', '轨道行程'))
+    return dict(result, legs=legs, distance_m=round(sum(x['distance_m'] for x in legs), 1),
+                output=str(args.output) if args.output else None, estimated=True,
+                warnings=['OSM 最近轨道与最短路径推算，未核实车次、站台或调度。'])
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        result = dict(ok=True, **run(args))
+    except QueryError as error:
+        result = dict(ok=False, code=error.code, error=str(error), **error.details)
+    except (ValueError, OSError, RuntimeError, ImportError, EOFError, pickle.UnpicklingError,
+            ElementTree.ParseError, subprocess.CalledProcessError) as error:
+        result = dict(ok=False, code='error', error=str(error))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

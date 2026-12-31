@@ -1,0 +1,102 @@
+"""用离线 PBF 贯通索引、命令行、网页共用的几何和 KML 导出。"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree
+
+import osmium
+
+ROOT = Path(__file__).resolve().parents[1]
+HAS_JS = importlib.util.find_spec('quickjs') is not None
+
+
+class RailCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        pbf = cls.root / 'example.osm.pbf'
+        with osmium.SimpleWriter(str(pbf)) as writer:
+            for nid, lon, name in [(1, 120, '起点'), (2, 120.01, '途经'), (3, 120.02, '终点'),
+                                   (4, 120.03, '同名'), (5, 120.04, '同名'), (6, 120.005, '中间'),
+                                   (7, 120.05, '孤站')]:
+                writer.add_node(osmium.osm.mutable.Node(id=nid, location=(lon, 30),
+                                                       tags={'railway': 'station', 'name': name}))
+            for wid, nodes in [(10, [1, 2]), (20, [2, 3]), (30, [4, 5]), (40, [5, 7])]:
+                tags = {'railway': 'rail', 'name': '甲线', 'colour': '#003685'}
+                if wid == 20:
+                    tags['oneway'] = 'yes'
+                writer.add_way(osmium.osm.mutable.Way(id=wid, nodes=nodes, tags=tags))
+            writer.add_relation(osmium.osm.mutable.Relation(id=100, members=[('w', 10, ''), ('w', 20, '')],
+                tags={'type': 'route', 'route': 'train', 'name': '测试线'}))
+        cls.invoke('index', str(pbf))
+
+    @classmethod
+    def invoke(cls, *args, spec=None, ok=True):
+        result = subprocess.run([sys.executable, str(ROOT / 'app/rail_cli.py'), *args],
+            cwd=cls.root, env=dict(os.environ, RAIL_DATA_DIR=str(cls.root / 'data')),
+            input=json.dumps(spec) if spec else None, capture_output=True, text=True, timeout=30)
+        if result.returncode != (0 if ok else 1):
+            raise AssertionError((result.stdout, result.stderr))
+        data = json.loads(result.stdout)
+        if data['ok'] != ok:
+            raise AssertionError(data)
+        return data
+
+    def test_search(self):
+        self.assertEqual(self.invoke('info')['index_format'], 1)
+        self.assertEqual(self.invoke('station', '同名', '--limit', '1')['total'], 2)
+        self.assertEqual(self.invoke('line', '测试')['results'][0]['id'], 100)
+
+    def test_via_and_projection(self):
+        for option in [('--relation-id', '100'), ('--line', '甲线'), ('--line', '测试线')]:
+            data = self.invoke('route', '--from', '中间', '--via', '途经', '--to', '终点',
+                               '--details', *option)
+            self.assertAlmostEqual(data['legs'][0]['path'][0]['span'][0], .5)
+            self.assertEqual([item['way_id'] for item in data['legs'][0]['path']], [10, 20])
+            self.assertTrue(1400 < data['distance_m'] < 1500)
+            self.assertIsNone(data['output'])
+
+    def test_errors_do_not_publish(self):
+        for a, b, error in [('同名', '孤站', 'ambiguous_station'), ('n4', '终点', 'no_path'),
+                            ('终点', '起点', 'no_path'), ('起点', '不存在', 'station_not_found')]:
+            result = self.invoke('route', '--from', a, '--to', b, '-o', 'bad.kml', ok=False)
+            self.assertEqual(result['code'], error)
+            self.assertFalse((self.root / 'bad.kml').exists())
+        self.assertEqual(self.invoke('route', '--from', '起点', '--to', '终点', '--mode', 'subway',
+                                    ok=False)['code'], 'no_track')
+        self.assertFalse(self.invoke('build', '-', spec={'legs': [{'from': '起点', 'to': '终点',
+                                                                  'typo': True}]}, ok=False)['ok'])
+
+    @unittest.skipUnless(HAS_JS, '完整 CLI 测试需 pip install .')
+    def test_transfer_and_no_overwrite(self):
+        spec = {'title': '甲 & 乙', 'legs': [{'from': '起点', 'to': '终点'}, {'from': 'n5', 'to': 'n4'}]}
+        self.invoke('build', '-', '-o', 'multi.kml', spec=spec)
+        file = self.root / 'multi.kml'
+        xml = ElementTree.parse(file)
+        self.assertEqual(xml.findtext('.//{*}name'), spec['title'])
+        self.assertEqual([node.text for node in xml.findall('.//{*}coordinates')],
+                         ['120,30,0 120.01,30,0 120.02,30,0', '120.04,30,0 120.03,30,0'])
+        original = file.read_bytes()
+        self.invoke('build', '-', '-o', 'multi.kml', spec=spec, ok=False)
+        self.assertEqual(file.read_bytes(), original)
+
+    @unittest.skipUnless(HAS_JS and shutil.which('node'), '需要 CLI 依赖和 Node 对比网页输出')
+    def test_web_export_parity(self):
+        self.invoke('route', '--from', '起点', '--to', '终点', '-o', 'compare.kml')
+        script = (ROOT / 'app/static/journey_export.js').read_text() + """
+        const legs = [{name:'起点 → 终点'}];
+        const total_path_coords = [[120,120.01], [120.01,120.02]].map(pair => ({
+          leg:0, coords:pair.map(lon => [30,lon]), meta:{tags:{colour:'#003685'}}
+        }));
+        process.stdout.write(journeyKml({legs,total_path_coords}, 'all', legs.map(journeyColour)));
+        """
+        web = subprocess.check_output(['node', '-e', script])
+        self.assertEqual((self.root / 'compare.kml').read_bytes(), web)
