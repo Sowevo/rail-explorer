@@ -92,6 +92,7 @@ jobs:
           python -m venv env
           source env/bin/activate
           python -m pip install "./$WHEEL"
+          rail preview --help
           rail data list
           rail station 北京南 --region china --limit 1
           rail station 東京 --region japan --limit 1
