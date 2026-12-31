@@ -3,6 +3,7 @@
 import heapq
 import itertools
 import math
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -98,8 +99,41 @@ class Network:
             raise QueryError('line_not_found', f'找不到线路：{line}')
         return ways
 
-    def leg(self, leg, *, with_meta=False):
-        if not isinstance(leg, dict) or set(leg) - {'from', 'to', 'via', 'line', 'relation_id', 'mode'}:
+    def nearby(self, value, radius, mode, limit, avoid_service=False):
+        if not 1 <= radius <= 5000 or not 1 <= limit <= 100:
+            raise ValueError('radius 应为 1 到 5000 米，limit 应为 1 到 100。')
+        point = resolve_point(self.store, value)['point']
+        rows = []
+        for wid in self.index.candidates(*point, radius):
+            tags = self.planner.metadata[wid]['tags']
+            if (mode and tags.get('railway') != mode) or (avoid_service and tags.get('service')):
+                continue
+            metres, projected, _ = self.planner.projection(self.planner.raw(wid), point)
+            if metres <= radius:
+                rows.append((metres, wid, projected, tags))
+        rows.sort(key=lambda row: row[:2])
+        return dict(point=point, radius_m=radius, total=len(rows), results=[
+            dict(way_id=wid, offset_m=round(metres, 1), snapped_point=projected,
+                 name=tags.get('name'), ref=tags.get('ref'), mode=tags.get('railway'),
+                 usage=tags.get('usage'), service=tags.get('service'), oneway=tags.get('oneway'),
+                 highspeed=tags.get('highspeed'), maxspeed=tags.get('maxspeed'))
+            for metres, wid, projected, tags in rows[:limit]])
+
+    def line_set(self, names):
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, list) or len(names) > 20:
+            raise ValueError('线路偏好或排除项应为线路名或最多 20 个名称的数组。')
+        ways = set()
+        for name in names:
+            ways.update(self.constraint({'line': name}))
+        return ways
+
+    def leg(self, leg, *, with_meta=False, diagnostics=False):
+        started = time.perf_counter()
+        fields = {'from', 'to', 'via', 'line', 'relation_id', 'mode', 'prefer_line',
+                  'avoid_line', 'prefer_highspeed', 'avoid_service'}
+        if not isinstance(leg, dict) or set(leg) - fields:
             raise ValueError('行程段格式错误或包含未知字段。')
         via = leg.get('via', [])
         if not isinstance(via, list) or len(via) > 50:
@@ -110,9 +144,20 @@ class Network:
             raise ValueError('未知轨道类型。')
         allowed = self.constraint(leg)
         graph = LegGraph(self.planner, self.index, allowed, mode)
+        for field in ('avoid_service', 'prefer_highspeed'):
+            if field in leg and type(leg[field]) is not bool:
+                raise ValueError(f'{field} 应为布尔值。')
+        graph.preferred = self.line_set(leg.get('prefer_line', []))
+        graph.excluded = self.line_set(leg.get('avoid_line', []))
+        if graph.preferred and graph.preferred <= graph.excluded:
+            raise ValueError('偏好线路已被全部排除。')
+        graph.avoid_service = leg.get('avoid_service', False)
+        graph.prefer_highspeed = leg.get('prefer_highspeed', False)
         # 先登记全部投影，保证压缩边首次展开时已经包含途经站。
         choices = graph.candidates(stops)
+        ready = time.perf_counter()
         path, selected = graph.shortest(stops, choices)
+        finished = time.perf_counter()
         for station, option, options in zip(stops, selected, choices):
             metres, wid, vertex = option
             station.update(way_id=wid, offset_m=round(metres, 1))
@@ -126,7 +171,13 @@ class Network:
             if with_meta:
                 track['meta'] = self.index.track_meta(item['way_id'])
             items.append(track)
-        return {'name': ' → '.join(s['name'] for s in stops), 'mode': graph.mode, 'path': path, 'stations': stops}, items
+        summary = dict(name=' → '.join(s['name'] for s in stops), mode=graph.mode, path=path, stations=stops)
+        if diagnostics:
+            summary['diagnostics'] = dict(
+                prepare_ms=round((ready - started) * 1000, 2), search_ms=round((finished - ready) * 1000, 2),
+                expanded_states=graph.visited, expanded_ways=len(graph.expanded),
+                candidates=[[dict(way_id=w, offset_m=round(m, 1)) for m, w, _ in opts] for opts in choices])
+        return summary, items
 
 
 # 每站只计一次偏移，权重至少为 1 才能覆盖到站中心的启发式估算。
@@ -149,6 +200,9 @@ class LegGraph:
         self.index = index
         self.p = planner
         self.allowed = allowed
+        self.preferred, self.excluded = set(), set()
+        self.avoid_service = self.prefer_highspeed = False
+        self.weights = {}
         self.mode = mode
         self.splits = defaultdict(dict)
         self.anchors = set()
@@ -157,9 +211,11 @@ class LegGraph:
         self.points = {}
 
     def accepts(self, wid):
-        if self.allowed is not None and wid not in self.allowed:
+        if wid in self.excluded or (self.allowed is not None and wid not in self.allowed):
             return False
         tags = self.p.metadata[wid]['tags']
+        if self.avoid_service and tags.get('service'):
+            return False
         return (not self.mode or tags.get('railway') == self.mode) and tags.get('service') not in (
             'yard', 'siding', 'spur', 'crossover')
 
@@ -229,7 +285,16 @@ class LegGraph:
         if wid in self.expanded or not self.accepts(wid):
             return
         self.expanded.add(wid)
-        direction = self.p.metadata[wid]['tags'].get('oneway')
+        tags = self.p.metadata[wid]['tags']
+        direction = tags.get('oneway')
+        # 惩罚只影响搜索成本，保留真实里程和 A* 下界。
+        weight = 1.0
+        if self.preferred and wid not in self.preferred:
+            weight += 0.25
+        if self.prefer_highspeed and tags.get('highspeed') != 'yes':
+            weight += 0.2
+        if weight > 1:
+            self.weights[wid] = weight
         nodes, _, segments = self.index.store.way(wid)
         # 仅在投影落入压缩边内部时重算这条边；span 仍指向原始节点序号。
         for start, end, length in segments:
@@ -311,7 +376,8 @@ class LegGraph:
             for wid in ([u[0]] if isinstance(u, tuple) else sorted(self.p.node_ways.get(u, ()))):
                 self.expand(wid)
             for v, length, wid, a, b in self.edges[u]:
-                offer(Label(stage, v, label.cost + length, label.segment + length, label, (wid, a, b)))
+                cost = label.cost + length * self.weights.get(wid, 1)
+                offer(Label(stage, v, cost, label.segment + length, label, (wid, a, b)))
 
         if arrivals:
             return list(arrivals.values())

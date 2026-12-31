@@ -181,6 +181,31 @@ class RailStoreTests(unittest.TestCase):
             self.assertEqual(sum('SELECT tags FROM relations' in q for q in queries), 1)
             self.assertFalse(any('members FROM relations' in q for q in queries))
 
+    def test_preferences_can_change_path_and_exclusions_are_hard(self):
+        # 10 略长于直线 30，偏好可以改变选择，但不能突破排除约束。
+        self.data['way_to_meta'][10]['tags'].update(name='高速', highspeed='yes')
+        self.data['way_to_meta'][10]['name'] = '高速'
+        self.data['way_to_nodes'][30] = [1, 5]
+        self.data['node_to_ways'][1].append(30)
+        self.data['node_to_ways'][5].append(30)
+        self.data['way_to_meta'][30] = dict(id=30, name='短线', tags={'railway': 'rail', 'name': '短线', 'service': 'passing'})
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            network = Network(store)
+            def chosen(**kwargs):
+                leg, _ = network.leg(dict(kwargs, **{'from': '甲', 'to': '乙'}))
+                return leg['path'][0]['way_id']
+            self.assertEqual(chosen(), 30)
+            self.assertEqual(chosen(prefer_highspeed=True), 10)
+            self.assertEqual(chosen(prefer_line=['高速']), 10)
+            self.assertEqual(chosen(avoid_line='短线'), 10)
+            self.assertEqual(chosen(avoid_service=True), 10)
+            self.assertEqual(chosen(prefer_highspeed=True, avoid_line='高速'), 30)
+            with self.assertRaises(ValueError):
+                chosen(prefer_line='高速', avoid_line='高速')
+            with self.assertRaises(QueryError):
+                chosen(relation_id=100, avoid_line='高速')
+
     def test_spatial_and_relations(self):
         with RailStore(self.root) as store:
             self.assertEqual(store.nearby.query(35, 139, 100)['total'], 1)

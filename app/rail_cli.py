@@ -8,18 +8,19 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from xml.etree import ElementTree
 
 if __package__:
     from .index_store import database_path, read_metadata, resolve_index, validate_index
     from .routing import Network, QueryError, search
     from .rail_store import RailStore
-    from .stations import distance
+    from .route_report import report, geojson, gpx
 else:
     from index_store import database_path, read_metadata, resolve_index, validate_index
     from routing import Network, QueryError, search
     from rail_store import RailStore
-    from stations import distance
+    from route_report import report, geojson, gpx
 
 HERE = Path(__file__).resolve().parent
 REGIONS = ('china', 'japan')
@@ -55,26 +56,47 @@ def parser():
     group = route.add_mutually_exclusive_group()
     group.add_argument('--line')
     group.add_argument('--relation-id', type=int)
-    route.add_argument('--mode', choices=['rail', 'subway', 'light_rail', 'monorail'])
+    modes = ['rail', 'subway', 'light_rail', 'monorail']
+    route.add_argument('--mode', choices=modes)
+    route.add_argument('--prefer-line', action='append', help='优先线路，可重复')
+    route.add_argument('--avoid-line', action='append', help='禁止线路，可重复')
+    route.add_argument('--prefer-highspeed', action='store_true', help='偏好标注为高速的轨道')
+    route.add_argument('--avoid-service', action='store_true', help='排除所有带 service 标签的轨道')
+    nearby = command('nearby', '按距离列出附近轨道')
+    nearby.add_argument('--point', required=True, help=point_help)
+    nearby.add_argument('--mode', choices=modes)
+    nearby.add_argument('--radius', type=int, default=200, help='米，默认 200，最大 5000')
+    nearby.add_argument('--limit', type=int, default=20)
+    nearby.add_argument('--avoid-service', action='store_true', help='隐藏带 service 标签的轨道')
+    batch = command('batch', '逐行预览 JSONL 行程，共用同一本地数据库')
+    batch.add_argument('--input', default='-', help='JSONL 文件，默认从标准输入读取')
     build = command('build', '读取多段行程 JSON')
     build.add_argument('file', help='JSON 文件路径或 -（标准输入）')
     for p in (route, build):
-        p.add_argument('-o', '--output', type=Path, help='写入新的 .kml 文件，省略时仅预览')
-        p.add_argument('--details', action='store_true', help='返回具体 way_id 和保留区间')
+        p.add_argument('-o', '--output', type=Path, help='写入新的 .kml、.gpx 或 .geojson 文件')
+    for p in (route, build, batch):
+        level = p.add_mutually_exclusive_group()
+        level.add_argument('--summary', action='store_true', help='精简输出，不列出各站投影')
+        p.add_argument('--diagnostics', action='store_true', help='添加候选、搜索状态、耗时及内存')
+        level.add_argument('--details', action='store_true', help='返回具体 way_id 和保留区间')
     return cli
 
 
 def specification(args):
     if args.command == 'route':
         leg = {'from': args.origin, 'to': args.to, 'via': args.via}
-        for field in ('line', 'relation_id', 'mode'):
+        for field in ('line', 'relation_id', 'mode', 'prefer_line', 'avoid_line',
+                      'prefer_highspeed', 'avoid_service'):
             if getattr(args, field) is not None:
                 leg[field] = getattr(args, field)
         return {'legs': [leg]}
     if args.command != 'build':
         return {}
     raw = sys.stdin.read() if args.file == '-' else Path(args.file).read_text(encoding='utf-8')
-    spec = json.loads(raw)
+    return validate_spec(json.loads(raw), args.region)
+
+
+def validate_spec(spec, region):
     if not isinstance(spec, dict) or set(spec) - {'region', 'legs', 'title'}:
         raise ValueError('行程仅接受 region、legs、title。')
     if not isinstance(spec.get('legs'), list) or not 1 <= len(spec['legs']) <= 100:
@@ -82,14 +104,12 @@ def specification(args):
     if not isinstance(spec.get('title', ''), str):
         raise ValueError('title 应为字符串。')
     if 'region' in spec and (spec['region'] not in (*REGIONS, 'custom') or
-                             args.region and args.region != spec['region']):
+                             region and region != spec['region']):
         raise ValueError('地区无效或与命令行不一致。')
     return spec
 
 
-def write_kml(target, legs, tracks, title):
-    if target.suffix.lower() != '.kml':
-        raise ValueError('输出文件必须以 .kml 结尾。')
+def kml(legs, tracks, title):
     # 共享网页导出器。只执行打包的静态源码，所有外部数据作为字符串参数传入。
     from quickjs import Context, JSException
     js = Context()
@@ -103,10 +123,23 @@ def write_kml(target, legs, tracks, title):
     except JSException as error:
         raise ValueError(f'KML 导出失败：{error}') from error
     ElementTree.fromstring(xml)
+    return xml
+
+
+def write_tracks(target, legs, tracks, title):
+    suffix = target.suffix.lower()
+    if suffix == '.kml':
+        content = kml(legs, tracks, title)
+    elif suffix == '.gpx':
+        content = gpx(tracks, title)
+    elif suffix == '.geojson':
+        content = geojson(legs, tracks, title)
+    else:
+        raise ValueError('输出文件必须以 .kml、.gpx 或 .geojson 结尾。')
     # 创建成功之前不暴露半个文件，也不覆盖用户的已有轨迹。
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        stage = Path(tmp) / 'route.kml'
-        stage.write_text(xml, encoding='utf-8')
+        stage = Path(tmp) / 'route'
+        stage.write_text(content, encoding='utf-8')
         os.link(stage, target)
 
 
@@ -157,32 +190,83 @@ def query(args, store, directory, region, spec):
         records = store.station_records(args.query) if args.command == 'station' else store.lines()
         found = search(records, args.query)
         return dict(result, total=len(found), results=found[:args.limit])
+    if args.command == 'nearby':
+        rows = Network(store).nearby(args.point, args.radius, args.mode, args.limit, args.avoid_service)
+        return dict(result, **rows)
+    if args.command == 'batch':
+        if args.input == '-':
+            return batch_queries(sys.stdin, args, store, result)
+        with open(args.input, encoding='utf-8-sig') as stream:
+            return batch_queries(stream, args, store, result)
+    return journey(args, store, result, spec)
+
+
+def batch_queries(stream, args, store, result):
+    # 每行只能预览，禁止行程数据指定文件路径或切换数据库。
+    failed = False
+    for number, raw in enumerate(stream, 1):
+        if not raw.strip():
+            continue
+        try:
+            spec = json.loads(raw)
+            if isinstance(spec, dict) and 'from' in spec:
+                spec = {'legs': [spec]}
+            spec = validate_spec(spec, result['region'])
+            row = dict(ok=True, **journey(args, store, result, spec))
+        except QueryError as error:
+            row = dict(ok=False, code=error.code, error=str(error), **error.details)
+        except (ValueError, RecursionError) as error:
+            row = dict(ok=False, code='error', error=str(error))
+        failed |= not row['ok']
+        print(json.dumps(dict(row, row=number), ensure_ascii=False), flush=True)
+    return int(failed)
+
+
+def journey(args, store, result, spec):
+    start = time.perf_counter()
+    output = getattr(args, 'output', None)
     network = Network(store)
     legs, tracks = [], []
     for index, leg in enumerate(spec['legs']):
         try:
-            summary, items = network.leg(leg, with_meta=bool(args.output))
+            summary, items = network.leg(leg, with_meta=bool(output and output.suffix.lower() == '.kml'),
+                                         diagnostics=args.diagnostics)
         except QueryError as error:
             error.details['leg'] = index + 1
             raise
-        summary['distance_m'] = round(sum(distance(a, b) for item in items
-                                          for a, b in zip(item['coords'], item['coords'][1:])), 1)
-        summary['way_count'] = len(summary['path'])
+        report(summary, items, network.planner, args.details)
         if not args.details:
             del summary['path']
         legs.append(summary)
-        if args.output:
+        if output:
             tracks.extend(dict(item, leg=index) for item in items)
-    if args.output:
-        write_kml(args.output, legs, tracks, spec.get('title', '轨道行程'))
+    if output:
+        write_tracks(output, legs, tracks, spec.get('title', '轨道行程'))
     warnings = ['基于 OSM 轨道和站点偏移推算，未核实车次、站台或调度。']
-    for leg in legs:
+    for i, leg in enumerate(legs, 1):
+        if leg['checks']['alerts']:
+            warnings.append(f"第 {i} 段请核查 " + ', '.join(leg['checks']['alerts']))
+        for offset in leg['checks']['large_offsets']:
+            warnings.append(f"第 {i} 段第 {offset['index']} 个点 {offset['name']} 距选用轨道 "
+                            f"w{offset['way_id']} 有 {offset['offset_m']} 米，请核对。")
         for station in leg['stations']:
             if 'nearest_way_id' in station:
                 warnings.append(f"{station['name']} 按全程里程和站点偏移综合选轨，"
                                 f"已从 w{station['nearest_way_id']} 改用 w{station['way_id']}。")
+        if args.summary:
+            del leg['stations']
+    if args.diagnostics:
+        peak = None
+        try:
+            import resource
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            peak = round(peak / (1048576 if sys.platform == 'darwin' else 1024), 2)
+        except ImportError:
+            pass
+        result = dict(result, diagnostics=dict(elapsed_ms=round((time.perf_counter() - start) * 1000, 2),
+                                               process_peak_mib=peak))
     return dict(result, legs=legs, distance_m=round(sum(x['distance_m'] for x in legs), 1),
-                output=str(args.output) if args.output else None, estimated=True,
+                output=str(output) if output else None, estimated=True,
                 warnings=warnings)
 
 
@@ -190,13 +274,16 @@ def main():
     # argparse 会把负纬度的坐标串当作选项，合并为 --from=-33.8,151.2。
     argv = []
     for arg in sys.argv[1:]:
-        if argv and argv[-1] in ('--from', '--to', '--via') and arg.startswith('-') and ',' in arg:
+        if argv and argv[-1] in ('--from', '--to', '--via', '--point') and arg.startswith('-') and ',' in arg:
             argv[-1] += '=' + arg
         else:
             argv.append(arg)
     args = parser().parse_args(argv)
     try:
-        result = dict(ok=True, **run(args))
+        response = run(args)
+        if args.command == 'batch':
+            return response
+        result = dict(ok=True, **response)
     except QueryError as error:
         result = dict(ok=False, code=error.code, error=str(error), **error.details)
     except (ValueError, OSError, RuntimeError, ImportError, EOFError, sqlite3.Error,

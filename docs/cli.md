@@ -58,7 +58,62 @@ rail build journey.json --details -o journey.kml
 
 示例只表达乘车意图。站名、线路及其关联取决于本地数据。搜索允许子串，用车站规划时要求精确名称或站点 ID（如 n413828077）。同名站点按 stop_area 分组，无法唯一确定时返回候选。线路约束可选 line（线路关系名、ref 或轨道名）或 relation_id（关系数字 ID），两者互斥。换乘必须拆段。单段命令的 --via 可重复。最多 100 段，每段最多 50 个途经点。
 
-参数解析成功后，stdout 默认输出一个 JSON 对象，也接受 --json。--help 和参数格式错误使用 argparse 的文本提示。退出码 0 表示成功，1 表示业务或文件错误，2 表示命令行语法错误。业务错误包含 code 和 error，部分提供 candidates 和从 1 开始的 leg。成功结果中 distance_m 单位为米，point 为 [纬度, 经度]，offset_m 为站点到轨道的距离。--details 增加有序轨道和 span（从 0 开始的轨道节点位置，小数为插值）。省略 -o 仅预览。输出文件不会覆盖。
+除 batch 外，参数解析成功后 stdout 默认输出一个 JSON 对象，也接受 --json。--help 和参数格式错误使用 argparse 的文本提示。退出码 0 表示成功，1 表示业务或文件错误，2 表示命令行语法错误。业务错误包含 code 和 error，部分提供 candidates 和从 1 开始的 leg。成功结果中 distance_m 单位为米，point 为 [纬度, 经度]，offset_m 为站点到轨道的距离。--details 增加有序轨道和 span（从 0 开始的轨道节点位置，小数为插值）。省略 -o 仅预览。输出文件不会覆盖。
+
+## 附近轨道与线路偏好
+
+```bash
+rail nearby --region china --point 22.9914143,113.2640375 --radius 200 --mode rail --avoid-service
+rail route --region china --from 广州南 --to n5369745039 --mode rail --prefer-line 广深港高速线 --summary
+```
+
+`--point` 接受坐标、站点名或 ID。半径单位为米，默认 200，范围 1 到 5000。`--limit` 默认 20，最多 100。返回半径内匹配轨道的总数、按距离排列的投影、OSM 轨道 ID 和标签。查询默认列出侧线等设施，寻路会额外过滤部分用途。可用 `--avoid-service` 隐藏有 service 的轨道。距离近不保证连通。
+
+| route 参数 | 单段 JSON 字段 | 作用 |
+|---|---|---|
+| `--prefer-line` | `prefer_line` | 偏好集合以外的轨道按 1.25 倍里程计搜索成本 |
+| `--avoid-line` | `avoid_line` | 禁用匹配轨道，包括和其他线路共用的部分 |
+| `--prefer-highspeed` | `prefer_highspeed` | 没有明确 highspeed=yes 的轨道加收 20% 搜索成本 |
+| `--avoid-service` | `avoid_service` | 排除全部带 service 值的轨道 |
+
+前两项可重复，JSON 传字符串或最多 20 个名称组成的数组，匹配规则同 `--line`。后两项是布尔值。惩罚按原始里程相加，最多增加 45%，只作用于搜索，输出里程和绕行上限按真实轨道计算。偏好不能覆盖单向、途经点、类型、排除或指定线路约束。OSM 标签缺失可能影响选择。
+
+## 结果核查
+
+`route`、`build` 和 `batch` 预览默认保留站点投影。每个 leg 的 `lines` 按首次经过顺序汇总轨道 name、里程及占比，缺名用 ref，再缺则为 null。相同名称合计，不代表已核实的运行线路。未指定偏好时，原有寻路成本不变。
+
+- `--summary` 省略各站投影，适合初筛。
+- `--details` 加上轨道 path 及逐段 line_sequence，相邻同名轨道合并，折返后再次出现的线路仍保留顺序。与 summary 互斥。
+- `--diagnostics` 可与以上任一选项组合。每段列出候选、准备与搜索耗时、展开状态和轨道数。外层 elapsed_ms 从处理行程到完成导出计时，不含启动与打开数据库。process_peak_mib 是进程历史最高 RSS，批量时包含之前的行程，不支持的平台返回 null。
+
+`checks` 独立检查每个乘车段，提示不阻断导出。direct_m 是按输入顺序逐对直线距离之和，包含途经点。detour_ratio 是轨道里程除以该距离，分母为零时为 null。以下阈值用于定位疑点，真实环线和折返也可能触发。
+
+| alerts | 判断方式 |
+|---|---|
+| detour | 绕行比超过 1.6 且多出超过 1 公里 |
+| repeated_track | 同一 OSM way 的重叠区间重复行驶累计至少 100 米 |
+| backtrack | 同一 way 正反方向配对的重合距离至少 100 米，计入重复行驶 |
+| large_offset | 车站偏移超过 100 米或坐标偏移超过 50 米，large_offsets 给出从 1 开始的点序号 |
+| frequent_line_changes | 至少切换 5 次线路名称，平均每次不足 10 公里，忽略未命名段 |
+| highspeed_change | 明确标注 highspeed=yes 和 no 的轨道之间有切换，跳过未知值 |
+
+## 批量预览与导出
+
+`rail batch --region china --input requests.jsonl --summary` 共用一次只读数据库连接。省略 input 或传入 - 时读取标准输入。每个非空行是单段对象或完整行程，例如
+
+```jsonl
+{"from":"广州南","via":["虎门"],"to":"n5369745039","mode":"rail","prefer_line":["广深港高速线"]}
+{"legs":[{"from":"北京南","to":"天津","mode":"rail","prefer_highspeed":true}]}
+```
+
+每行输出一个 JSON，row 是从 1 开始的原始行号。单行输入或寻路错误不阻断后续行，有失败时最终退出码为 1。整批使用同一地区，不能在行内指定写入路径。选择需要的行程后用 route 或 build 单独导出。
+
+```bash
+rail build journey.json -o journey.gpx
+rail build journey.json -o journey.geojson
+```
+
+扩展名选择 KML、GPX 1.1 或 GeoJSON。每段换乘或不连续几何单独写入 trkseg 或 LineString，不补连接线，不生成虚构时间。GeoJSON 坐标是经度在前，CLI 输入是纬度在前。三种格式均拒绝覆盖已有文件。
 
 ## 与网页共用的部分和限制
 
@@ -101,7 +156,7 @@ rail route --region china --mode rail --from 北京南 --via 济南西 --via 南
 ```
 
 1. 车站在 500 米内、坐标在 100 米内寻找符合类型和线路约束的轨道，排除 yard、siding、spur、crossover。未指定 mode 时按首站最近轨道锁定类型。停靠点及精确落轨的站点固定。其余站先取最多 4 个投影，偏移不超过最近值加 25 米。若轨道与相邻站初选轨道同名，可放宽到最近值加 100 米，每站合计最多 8 个。
-2. 每对相邻站运行多源多目标 A*，按动态规划为每个可达的途经站投影保留最低累计成本和前序路径，到终点后统一回溯。在同一投影处确认到站并继续，禁止站内跳轨。按共享 OSM 节点连接并遵循明确的 oneway。候选路径的成本为轨道米数加上各站偏移米数之和的 10 倍。偏移只计入选轨成本，每站一次，里程和 KML 仅包含轨道。stations 中的 way_id 和 offset_m 表示实际选用的投影，改选时另有 nearest_way_id 和 warnings。
+2. 每对相邻站运行多源多目标 A*，按动态规划为每个可达的途经站投影保留最低累计成本和前序路径，到终点后统一回溯。在同一投影处确认到站并继续，禁止站内跳轨。按共享 OSM 节点连接并遵循明确的 oneway。候选路径的成本为按偏好加权的轨道米数加上各站偏移米数之和的 10 倍。偏移只计入选轨成本，每站一次，里程和 KML 仅包含轨道。stations 中的 way_id 和 offset_m 表示实际选用的投影，改选时另有 nearest_way_id 和 warnings。
 3. 未指定线路时，相邻两站间的轨道长度上限取直线距离的 3 倍与直线距离加 20 公里中的较大值。搜索受限时可能返回 detour_limit，segment 从 1 开始。确需绕行时可补充有依据的途经站或指定线路。指定线路后仅在该线路内选轨，不设绕行上限。每个 leg 的所有相邻站搜索合计最多展开 50 万个状态。
 
 站台或并行线路可能投影到错误股道，路线关系只约束允许的轨道集合。结果是候选范围内按综合成本推算的路径，不检查时刻表、真实交路和列车调度，不能用作实际乘车或行车依据。没有找到路径也不代表现实中不通。

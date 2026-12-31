@@ -124,6 +124,62 @@ class RailCliTests(unittest.TestCase):
         self.assertEqual(self.invoke('route', '--from', '起点', '--via', '30,120',
                                      '--to', '终点', ok=False)['code'], 'same_point')
 
+    def test_nearby_and_diagnostics(self):
+        nearby = self.invoke('nearby', '--point', '30,120.01', '--radius', '100', '--limit', '1')
+        self.assertEqual(nearby['total'], 2)
+        self.assertEqual(len(nearby['results']), 1)
+        self.assertEqual(nearby['results'][0]['way_id'], 10)
+        self.assertEqual(self.invoke('nearby', '--point', '起点', '--mode', 'subway')['total'], 0)
+        self.invoke('nearby', '--point', '起点', '--radius', '0', ok=False)
+        data = self.invoke('route', '--from', '起点', '--to', '终点', '--prefer-line', '甲线',
+                           '--prefer-highspeed', '--summary', '--diagnostics')
+        leg = data['legs'][0]
+        self.assertNotIn('stations', leg)
+        self.assertNotIn('path', leg)
+        self.assertEqual(leg['lines'][0]['percentage'], 100)
+        self.assertEqual(leg['distance_m'], self.invoke('route', '--from', '起点', '--to', '终点')['distance_m'])
+        self.assertGreater(leg['diagnostics']['expanded_states'], 0)
+        self.assertIn('process_peak_mib', data['diagnostics'])
+        self.invoke('route', '--from', '起点', '--to', '终点', '--avoid-line', '甲线', ok=False)
+
+    def test_partial_backtrack(self):
+        d = self.invoke('route', '--from', '起点', '--via', '途经', '--to', '中间', '--details')
+        leg = d['legs'][0]
+        checks = leg['checks']
+        self.assertIn('backtrack', checks['alerts'])
+        self.assertEqual(checks['repeated_m'], checks['backtrack_m'])
+        self.assertAlmostEqual(checks['backtrack_m'], d['distance_m'] / 3, delta=.1)
+        self.assertEqual(len(leg['line_sequence']), 1)
+        offset = self.invoke('route', '--from', '30.0008,120.002', '--to', '终点')
+        self.assertEqual(offset['legs'][0]['checks']['large_offsets'][0]['index'], 1)
+
+    def test_batch_rows_are_isolated(self):
+        rows = ['{"from":"起点","to":"途经"}', 'bad-json', '',
+                '{"from":"起点","to":"终点","output":"x.kml"}',
+                '{"legs":[{"from":"起点","to":"终点"}]}']
+        run = subprocess.run([sys.executable, str(ROOT / 'app/rail_cli.py'), 'batch', '--summary'],
+                             input='\n'.join(rows), capture_output=True, text=True, cwd=self.root,
+                             env=dict(os.environ, RAIL_DATA_DIR=str(self.root / 'data')), timeout=30)
+        self.assertEqual(run.returncode, 1)
+        replies = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual([x['row'] for x in replies], [1, 2, 4, 5])
+        self.assertEqual([x['ok'] for x in replies], [True, False, False, True])
+        self.assertFalse((self.root / 'x.kml').exists())
+
+    def test_geojson_and_gpx_separate_transfers(self):
+        spec = {'title': '甲 & 乙', 'legs': [{'from': '起点', 'to': '终点'}, {'from': 'n5', 'to': 'n4'}]}
+        for suffix in ['geojson', 'gpx']:
+            file = self.root / ('multi.' + suffix)
+            self.invoke('build', '-', '-o', str(file), spec=spec)
+            self.invoke('build', '-', '-o', str(file), spec=spec, ok=False)
+        geo = json.loads((self.root / 'multi.geojson').read_text())
+        self.assertEqual([f['geometry']['coordinates'] for f in geo['features']],
+                         [[[120,30], [120.01,30], [120.02,30]], [[120.04,30], [120.03,30]]])
+        xml = ElementTree.parse(self.root / 'multi.gpx')
+        self.assertEqual(xml.findtext('.//{*}name'), spec['title'])
+        self.assertEqual(len(xml.findall('.//{*}trkseg')), 2)
+        self.assertEqual(float(xml.find('.//{*}trkpt').get('lat')), 30)
+
     def test_errors_do_not_publish(self):
         for a, b, error in [('同名', '孤站', 'ambiguous_station'), ('n4', '终点', 'no_path'),
                             ('终点', '起点', 'no_path'), ('起点', '不存在', 'station_not_found')]:
