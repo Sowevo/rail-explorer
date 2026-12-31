@@ -6,12 +6,42 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from index_store import DATABASE, build_database, validate_index
 from rail_store import RailStore, RailStations
-from routing import Network, QueryError
+from routing import LegGraph, Network, QueryError
 from stations import distance
+
+
+class SegmentTests(unittest.TestCase):
+    def route(self, edges):
+        # 已展开的单向图。坐标只用于启发式和绕行上限，边长单位为米。
+        points = {n: (35, 139 + n * .000001) for n in range(1, 6)}
+        graph = LegGraph(SimpleNamespace(coords=points, node_ways={}), None, None, 'rail')
+        for wid, (a, b, length) in enumerate(edges, 1):
+            graph.edges[a].append((b, length, wid, 0, 1))
+        stops = [dict(point=points[n]) for n in (1, 2, 5)]
+        choices = [[(0, 1, 1)], [(0, 1, 2), (.1, 2, 3)], [(0, 5, 5)]]
+        path, selected = graph.shortest(stops, choices)
+        return [p['way_id'] for p in path], selected[1][2]
+
+    def test_selects_more_expensive_prefix_for_better_total(self):
+        edges = [(1, 2, 10), (1, 3, 20), (2, 5, 100), (3, 5, 10)]
+        self.assertEqual(self.route(edges), ([2, 4], 3))
+        # 后半程相同时应选较便宜的前缀。
+        self.assertEqual(self.route(edges[:2] + [(2, 5, 10), (3, 5, 10)]), ([1, 3], 2))
+
+    def test_preserves_shorter_segment_when_cheaper_prefix_exceeds_limit(self):
+        # 在节点 4 汇合。经 2 累计成本低，但第二段 21 km 超限。经 3 的 19 km 仍可达。
+        edges = [(1, 2, 100), (1, 3, 4000), (2, 4, 18000), (3, 4, 16000), (4, 5, 3000)]
+        self.assertEqual(self.route(edges), ([2, 4, 5], 3))
+
+    def test_offset_penalty_is_counted_once_at_via(self):
+        # 经 3 节省 1.5 米，扣除一次 1 米偏移惩罚仍占优。
+        edges = [(1, 2, 10), (1, 3, 10), (2, 5, 11.5), (3, 5, 10)]
+        self.assertEqual(self.route(edges), ([2, 4], 3))
 
 
 class RailStoreTests(unittest.TestCase):

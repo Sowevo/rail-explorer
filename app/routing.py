@@ -106,7 +106,7 @@ class Network:
         return {'name': ' → '.join(s['name'] for s in stops), 'mode': graph.mode, 'path': path, 'stations': stops}, items
 
 
-# 一次到站只计一次偏移，权重至少为 2 才能覆盖启发式中的进出站直线距离。
+# 每站只计一次偏移，权重至少为 1 才能覆盖到站中心的启发式估算。
 OFFSET_WEIGHT = 10
 
 
@@ -224,70 +224,75 @@ class LegGraph:
                     self.edges[v].append((u, metres, wid, b, a))
 
     def shortest(self, stops, choices):
-        """分层多源多目标 A*。到站只能在同一顶点进入下一层，也可继续寻找其他股道。"""
-        points = [s['point'] for s in stops]
+        """分段多源多目标 A*。每个到站投影只向下一段传递最优前缀。"""
         targets = [{c[2]: c for c in options} for options in choices]
-        radii = [max(row[0] for row in options) for options in choices]
-        limits = [math.inf] * len(stops)
-        suffix = [0.0] * len(stops)
-        for i in range(len(stops) - 1, 0, -1):
+        starts = [Label(1, vertex, OFFSET_WEIGHT * metres, 0, None, None)
+                  for metres, _, vertex in choices[0]]
+        self.visited = 0
+        for i in range(1, len(stops)):
             if choices[i - 1][0][2] == choices[i][0][2]:
                 raise QueryError('same_point', '相邻站点投影重合，请核对站点与线路。')
-            direct = distance(points[i - 1], points[i])
-            if self.allowed is None:
-                limits[i] = max(3 * direct, direct + 20000)
-            suffix[i - 1] = direct + suffix[i]
+            point = stops[i]['point']
+            direct = distance(stops[i - 1]['point'], point)
+            limit = max(3 * direct, direct + 20000) if self.allowed is None else math.inf
+            starts = self._segment(starts, targets[i], point, limit, i == len(stops) - 1)
+        return self.trace(min(starts, key=lambda x: x.cost), targets)
 
+    def _segment(self, starts, targets, point, limit, final):
+        stage = starts[0].stage
+        radius = max(c[0] for c in targets.values())
         serial = itertools.count()
-        queue, labels = [], {}
-        limited = set()
+        queue, labels, arrivals = [], {}, {}
+        limited = False
+        bounded = math.isfinite(limit)
 
         def offer(label):
-            i, u = label.stage, label.vertex
-            # 同一点的低成本路径可能已用完本段绕行额度。保留成本和里程互不支配的方案。
-            key = (i, u)
-            current = labels.get(key, ())
-            bounded = i < len(stops) and math.isfinite(limits[i])
+            nonlocal limited
+            u = label.vertex
+            # 段内保留成本与里程互不支配的方案。到站后绕行额度重置。
+            current = labels.get(u, ())
             if any(x.cost <= label.cost and (not bounded or x.segment <= label.segment)
                    for x in current):
                 return
-            estimate = label.cost
-            if i < len(stops):
-                remaining = distance(self.point(u), points[i])
-                if bounded and label.segment + max(0, remaining - radii[i]) > limits[i]:
-                    limited.add(i)
-                    return
-                # 经剩余各站中心的折线是下界，每站进出中心的额外距离由偏移惩罚覆盖。
-                estimate += remaining + suffix[i]
-            labels[key] = [x for x in current if x.cost < label.cost or
-                           (bounded and x.segment < label.segment)] + [label]
-            heapq.heappush(queue, (estimate, next(serial), label))
+            remaining = distance(self.point(u), point)
+            if bounded and label.segment + max(0, remaining - radius) > limit:
+                limited = True
+                return
+            labels[u] = [x for x in current if x.cost < label.cost or
+                         (bounded and x.segment < label.segment)] + [label]
+            heapq.heappush(queue, (label.cost + remaining, next(serial), label))
 
-        for metres, _, vertex in choices[0]:
-            offer(Label(1, vertex, OFFSET_WEIGHT * metres, 0, None, None))
-        visited = 0
+        for start in starts:
+            offer(start)
+        best = math.inf
         while queue:
-            _, _, label = heapq.heappop(queue)
-            i, u = label.stage, label.vertex
-            if label not in labels[i, u]:
+            estimate, _, label = heapq.heappop(queue)
+            # 终点只需最佳方案，途经站则要保留每个可达股道的最优前缀。
+            if final and estimate >= best:
+                break
+            u = label.vertex
+            if label not in labels[u]:
                 continue
-            if i == len(stops):
-                return self.trace(label, targets)
-            visited += 1
-            if visited > 500000:
+            self.visited += 1
+            if self.visited > 500000:
                 raise QueryError('search_limit', '搜索超过 50 万个状态，请指定线路或拆分行程。')
-            if u in targets[i] and label.segment > 0:
-                cost = label.cost + OFFSET_WEIGHT * targets[i][u][0]
-                offer(Label(i + 1, u, cost, 0, label, None))
+            # 到站中心的启发式一致，同一投影首次出队即为最低成本。
+            if u in targets and label.segment > 0 and u not in arrivals:
+                cost = label.cost + OFFSET_WEIGHT * targets[u][0]
+                arrivals[u] = Label(stage + 1, u, cost, 0, label, None)
+                best = min(best, cost)
+                if len(arrivals) == len(targets):
+                    break
             for wid in ([u[0]] if isinstance(u, tuple) else sorted(self.p.node_ways.get(u, ()))):
                 self.expand(wid)
             for v, length, wid, a, b in self.edges[u]:
-                offer(Label(i, v, label.cost + length, label.segment + length, label, (wid, a, b)))
+                offer(Label(stage, v, label.cost + length, label.segment + length, label, (wid, a, b)))
 
+        if arrivals:
+            return list(arrivals.values())
         if limited:
-            i = max(limited)
             raise QueryError('detour_limit', '在绕行上限内未找到路径，请指定线路或途经站。',
-                             limit_m=round(limits[i], 1), segment=i)
+                             limit_m=round(limit, 1), segment=stage)
         raise QueryError('no_path', '选定轨道之间没有找到连通路径，请检查方向、线路或拆分换乘。')
 
     @staticmethod
