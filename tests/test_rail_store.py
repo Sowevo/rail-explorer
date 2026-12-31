@@ -198,6 +198,9 @@ class RailStoreTests(unittest.TestCase):
             self.assertEqual(chosen(), 30)
             self.assertEqual(chosen(prefer_highspeed=True), 10)
             self.assertEqual(chosen(prefer_line=['高速']), 10)
+            self.assertEqual(chosen(prefer_line='w10'), 10)
+            self.assertEqual(chosen(prefer_line='r100'), 10)
+            self.assertEqual(chosen(avoid_line=['w30']), 10)
             self.assertEqual(chosen(avoid_line='短线'), 10)
             self.assertEqual(chosen(avoid_service=True), 10)
             self.assertEqual(chosen(prefer_highspeed=True, avoid_line='高速'), 30)
@@ -205,6 +208,31 @@ class RailStoreTests(unittest.TestCase):
                 chosen(prefer_line='高速', avoid_line='高速')
             with self.assertRaises(QueryError):
                 chosen(relation_id=100, avoid_line='高速')
+
+    def test_line_tag_collisions_and_ambiguous_relation(self):
+        self.data['relations'][100]['tags']['ref'] = 'r200'
+        self.data['relations'][200] = dict(id=200, tags={'type': 'route', 'name': 'R'},
+                                            members=[dict(type='w', ref=20, role='')])
+        self.data['relations'][300] = dict(id=300, tags={'type': 'route_master'},
+                                            members=[dict(type='r', ref=200, role='')])
+        self.data['way_to_meta'][20].update(ref='w10', name='300')
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            n = Network(store)
+            self.assertEqual(n.resolve_line('ref:r200'), {10})
+            self.assertEqual(n.resolve_line('r200'), {20})
+            self.assertEqual(n.resolve_line('r300'), {20})
+            self.assertEqual(n.resolve_line('ref:w10'), {20})
+            self.assertEqual(n.resolve_line('w10'), {10})
+            self.assertEqual(n.resolve_line('name:300'), {20})
+            with self.assertRaises(QueryError) as err:
+                n.resolve_line('300')
+            self.assertEqual(err.exception.code, 'line_not_found')
+            for field in ['line', 'prefer_line', 'avoid_line']:
+                with self.assertRaises(QueryError) as err:
+                    n.leg({'from': '甲', 'to': '乙', field: 'R'})
+                self.assertEqual(err.exception.code, 'ambiguous_line')
+                self.assertEqual({x['id'] for x in err.exception.details['candidates']}, {100, 200})
 
     def test_spatial_and_relations(self):
         with RailStore(self.root) as store:

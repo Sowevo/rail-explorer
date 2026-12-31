@@ -56,7 +56,7 @@ rail build journey.json
 rail build journey.json --details -o journey.kml
 ```
 
-示例只表达乘车意图。站名、线路及其关联取决于本地数据。搜索允许子串，用车站规划时要求精确名称或站点 ID（如 n413828077）。同名站点按 stop_area 分组，无法唯一确定时返回候选。线路约束可选 line（线路关系名、ref 或轨道名）或 relation_id（关系数字 ID），两者互斥。换乘必须拆段。单段命令的 --via 可重复。最多 100 段，每段最多 50 个途经点。
+示例只表达乘车意图。站名、线路及其关联取决于本地数据。搜索允许子串，用车站规划时要求精确名称或站点 ID（如 n413828077）。同名站点按 stop_area 分组，无法唯一确定时返回候选。线路约束可选 line 或 relation_id（关系数字 ID），两者互斥。换乘必须拆段。单段命令的 --via 可重复。最多 100 段，每段最多 50 个途经点。
 
 除 batch 外，参数解析成功后 stdout 默认输出一个 JSON 对象，也接受 --json。--help 和参数格式错误使用 argparse 的文本提示。退出码 0 表示成功，1 表示业务或文件错误，2 表示命令行语法错误。业务错误包含 code 和 error，部分提供 candidates 和从 1 开始的 leg。成功结果中 distance_m 单位为米，point 为 [纬度, 经度]，offset_m 为站点到轨道的距离。--details 增加有序轨道和 span（从 0 开始的轨道节点位置，小数为插值）。省略 -o 仅预览。输出文件不会覆盖。
 
@@ -69,6 +69,32 @@ rail route --region china --from 广州南 --to n5369745039 --mode rail --prefer
 
 `--point` 接受坐标、站点名或 ID。半径单位为米，默认 200，范围 1 到 5000。`--limit` 默认 20，最多 100。返回半径内匹配轨道的总数、按距离排列的投影、OSM 轨道 ID 和标签。查询默认列出侧线等设施，寻路会额外过滤部分用途。可用 `--avoid-service` 隐藏有 service 的轨道。距离近不保证连通。
 
+### 三个选项共用的线路写法
+
+从 0.2.0a8 起，`--line`、`--prefer-line`、`--avoid-line` 共用以下写法，适用于 route、build 和 batch。JSON 对应字段为 `line`、`prefer_line` 和 `avoid_line`。所有选择值均为字符串，纯数字请保留引号与前导零。
+
+| 输入示例 | 解释 |
+|---|---|
+| `京津城际线` | 精确匹配名称或 ref，先查 Relation，再查 Way |
+| `3010` | 纯数字按 ref 查找，不作为 OSM 对象 ID |
+| `r6148942` | 小写 r 加 Relation ID，展开本地轨道成员及子关系 |
+| `w845559692` | 小写 w 加 Way ID，只代表这一条轨道片段 |
+| `ref:r123`、`name:3010` | 明确按原始 ref 或 name 匹配，避免被当作 ID 或数字编号 |
+
+`--line` 限定整个乘车段只能走匹配到的轨道。单个 Way 往往很短，只有所有输入点都能投影到这条轨道且方向可达时才适合直接指定。保留 `--relation-id 9405634`，等价于 `--line r9405634`。ID 查不到时不会回退到名称匹配。多个关系同名或同编号时，按 ambiguous_line 返回的 candidates 核对方向，在原选项中改用 `r<id>`。
+
+```bash
+rail route --region china --mode rail --from 广州南 --to n5369745039 --line r9405634
+rail route --region china --mode rail --from 北京南 --to 天津 --avoid-line 3010
+rail route --region china --mode subway --from n468916502 --to w264721081 --line w376634457
+```
+
+同一偏好或排除数组可以混用不同写法。下面的行程在广深港高速线范围内偏好指定轨道，排除另一条轨道。
+
+```json
+{"legs":[{"from":"广州南","to":"n5369745039","mode":"rail","line":"3021","prefer_line":["w845559692","w414569493"],"avoid_line":"w845559679"}]}
+```
+
 | route 参数 | 单段 JSON 字段 | 作用 |
 |---|---|---|
 | `--prefer-line` | `prefer_line` | 偏好集合以外的轨道按 1.25 倍里程计搜索成本 |
@@ -76,7 +102,7 @@ rail route --region china --from 广州南 --to n5369745039 --mode rail --prefer
 | `--prefer-highspeed` | `prefer_highspeed` | 没有明确 highspeed=yes 的轨道加收 20% 搜索成本 |
 | `--avoid-service` | `avoid_service` | 排除全部带 service 值的轨道 |
 
-前两项可重复，JSON 传字符串或最多 20 个名称组成的数组，匹配规则同 `--line`。后两项是布尔值。惩罚按原始里程相加，最多增加 45%，只作用于搜索，输出里程和绕行上限按真实轨道计算。偏好不能覆盖单向、途经点、类型、排除或指定线路约束。OSM 标签缺失可能影响选择。
+前两项可重复，JSON 传字符串或最多 20 个字符串组成的数组，匹配规则同 `--line`。后两项是布尔值。惩罚按原始里程相加，最多增加 45%，只作用于搜索，输出里程和绕行上限按真实轨道计算。偏好不能覆盖单向、途经点、类型、排除或指定线路约束。OSM 标签缺失可能影响选择。
 
 ## 结果核查
 

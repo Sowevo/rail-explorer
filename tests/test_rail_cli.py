@@ -35,7 +35,7 @@ class RailCliTests(unittest.TestCase):
                     tags['oneway'] = 'yes'
                 writer.add_way(osmium.osm.mutable.Way(id=wid, nodes=nodes, tags=tags))
             writer.add_relation(osmium.osm.mutable.Relation(id=100, members=[('w', 10, ''), ('w', 20, '')],
-                tags={'type': 'route', 'route': 'train', 'name': '测试线'}))
+                tags={'type': 'route', 'route': 'train', 'name': '测试线', 'ref': '007'}))
         cls.invoke('index', str(pbf))
 
     @classmethod
@@ -73,6 +73,32 @@ class RailCliTests(unittest.TestCase):
             self.assertEqual([item['way_id'] for item in data['legs'][0]['path']], [10, 20])
             self.assertTrue(1400 < data['distance_m'] < 1500)
             self.assertIsNone(data['output'])
+
+    def test_line_selectors_and_legacy_relation(self):
+        route = ('route', '--from', '起点', '--to', '终点', '--details')
+        expected = self.invoke(*route, '--relation-id', '100')
+        for token in ('测试线', '007', 'r100', 'ref:007', 'name:测试线'):
+            self.assertEqual(self.invoke(*route, '--line', token), expected)
+            self.assertEqual(self.invoke(*route, '--prefer-line', token), expected)
+            self.assertEqual(self.invoke(*route, '--avoid-line', token, ok=False)['code'], 'no_track')
+        # 纯数字不是关系 ID，前导零属于 ref。
+        for value in ('100', '7', 'r999', 'w999'):
+            self.assertEqual(self.invoke(*route, '--line', value, ok=False)['code'], 'line_not_found')
+        for value in ('w0', 'r9223372036854775808'):
+            self.assertEqual(self.invoke(*route, '--prefer-line', value, ok=False)['code'], 'invalid_line_id')
+
+    def test_exact_way_and_mixed_lists(self):
+        route = ('route', '--from', '起点', '--to', '途经', '--details')
+        data = self.invoke(*route, '--line', 'w10', '--prefer-line', 'r100', '--prefer-line', 'w10',
+                           '--avoid-line', 'w20', '--avoid-line', 'w30')
+        self.assertEqual([x['way_id'] for x in data['legs'][0]['path']], [10])
+        leg = {'from': '起点', 'to': '途经', 'line': 'w10', 'prefer_line': ['007', 'w10'],
+               'avoid_line': ['w20', 'w30']}
+        self.assertEqual(self.invoke('build', '-', '--details', spec={'legs': [leg]}), data)
+        self.assertEqual(self.invoke(*route, '--avoid-line', 'w10', ok=False)['code'], 'no_track')
+        self.assertEqual(self.invoke('route', '--from', '起点', '--to', '终点', '--line', 'w10',
+                                     ok=False)['code'], 'no_track')
+        self.invoke('build', '-', spec={'legs': [dict(leg, relation_id=100)]}, ok=False)
 
     def test_ordered_via_matches_json_and_excludes_offset_cost(self):
         route = self.invoke('route', '--from', '起点', '--via', '中间', '--via', '途经',

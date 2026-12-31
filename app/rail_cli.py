@@ -54,12 +54,13 @@ def parser():
     route.add_argument('--to', required=True, help=point_help)
     route.add_argument('--via', action='append', default=[], help='按经过顺序重复指定' + point_help)
     group = route.add_mutually_exclusive_group()
-    group.add_argument('--line')
-    group.add_argument('--relation-id', type=int)
+    selector = '线路名、ref、r<关系ID> 或 w<轨道ID>（如 r9405634、w845559692）'
+    group.add_argument('--line', help='仅限指定轨道集合。' + selector)
+    group.add_argument('--relation-id', type=int, help='关系数字 ID，与 --line r<关系ID> 等价')
     modes = ['rail', 'subway', 'light_rail', 'monorail']
     route.add_argument('--mode', choices=modes)
-    route.add_argument('--prefer-line', action='append', help='优先线路，可重复')
-    route.add_argument('--avoid-line', action='append', help='禁止线路，可重复')
+    route.add_argument('--prefer-line', action='append', help='偏好，可重复。' + selector)
+    route.add_argument('--avoid-line', action='append', help='排除，可重复。' + selector)
     route.add_argument('--prefer-highspeed', action='store_true', help='偏好标注为高速的轨道')
     route.add_argument('--avoid-service', action='store_true', help='排除所有带 service 标签的轨道')
     nearby = command('nearby', '按距离列出附近轨道')

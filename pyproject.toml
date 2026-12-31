@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rail-explorer"
-version = "0.2.0a7"
+version = "0.2.0a8"
 description = "Offline OpenStreetMap railway track planning and KML export"
 requires-python = ">=3.10"
 dependencies = ["osmium==4.3.1", "tqdm==4.70.1", "quickjs-ng==0.18.0.2"]

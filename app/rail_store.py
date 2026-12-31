@@ -108,14 +108,23 @@ class RailStore(AbstractContextManager):
                            stop_area=feature.get('stop_area'), station=bool(feature.get('station_node')),
                            stop=bool(feature.get('stop_position')))
 
-    def lines(self):
+    def lines(self, exact=None, field=None):
         for rid, raw in self.db.execute('SELECT id,tags FROM relations'):
             tags = json.loads(raw)
+            if exact is not None:
+                # 搜索列表的显示名可能回退到关系 ID，匹配时只检查原始标签。
+                values = (tags.get(field),) if field else (tags.get('name'), tags.get('ref'))
+                if exact not in values:
+                    continue
             if tags.get('type') in ('route', 'route_master', 'railway'):
                 yield {'id': rid, 'name': tags.get('name') or tags.get('ref') or str(rid),
                        'from': tags.get('from'), 'to': tags.get('to'), 'ref': tags.get('ref')}
 
-    def named_ways(self, name):
+    def named_ways(self, name, field=None):
+        if field == 'ref':
+            return {row[0] for row in self.db.execute('SELECT id FROM ways WHERE ref=?', (name,))}
+        if field == 'name':
+            return {row[0] for row in self.db.execute('SELECT id FROM ways WHERE name=?', (name,))}
         return {row[0] for row in self.db.execute('SELECT id FROM ways WHERE name=? OR ref=?', (name, name))}
 
     def visible(self, south, west, north, east, limit=500):

@@ -3,6 +3,7 @@
 import heapq
 import itertools
 import math
+import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -80,23 +81,53 @@ class Network:
         self.index = store.nearby
 
     def constraint(self, leg):
-        line, rid = leg.get('line'), leg.get('relation_id')
         if 'relation_id' in leg:
-            if type(rid) is not int or rid not in self.index.relations or 'line' in leg:
+            rid = leg['relation_id']
+            if type(rid) is not int or not 0 < rid < 2**63 or 'line' in leg:
                 raise ValueError('请指定有效的 relation_id，不能与 line 同用。')
-            return set(self.index.relation_way_ids(rid))
-        if 'line' not in leg:
-            return None
-        if not isinstance(line, str) or not line.strip():
-            raise ValueError('线路名不能为空。')
-        matches = [r for r in self.store.lines() if line in (r['name'], r['ref'])]
+            return self.resolve_line(f'r{rid}')
+        return self.resolve_line(leg['line']) if 'line' in leg else None
+
+    def resolve_line(self, value):
+        """所有线路选项共享解析逻辑。显式 ID 永远不回退到同名标签。"""
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError('线路应为非空字符串，可用名称、ref、r<关系ID> 或 w<轨道ID>。')
+        token = value.strip()
+        match = re.fullmatch(r'([rw])([0-9]+)', token)
+        if match:
+            kind, digits = match.groups()
+            if len(digits) > 19 or not 0 < int(digits) < 2**63:
+                raise QueryError('invalid_line_id', 'OSM ID 必须是有效的正整数。', selector=token)
+            ident = int(digits)
+            if kind == 'w':
+                if ident not in self.store.ways:
+                    raise QueryError('line_not_found', f'本地没有轨道 w{ident}。', selector=token)
+                return {ident}
+            return self.relation_tracks(ident, token)
+
+        # 显式标签可消除 R1 等真实线路编号与 OSM ID 的冲突。
+        field, sep, text = token.partition(':')
+        if not sep or field not in ('name', 'ref'):
+            field, text = ('ref' if token.isdecimal() else None), token
+        if not text.strip():
+            raise ValueError('线路名称或 ref 不能为空。')
+        matches = list(self.store.lines(exact=text, field=field))
         if len(matches) > 1:
-            raise QueryError('ambiguous_line', '请用 relation_id 指定线路。', candidates=matches[:20])
+            raise QueryError('ambiguous_line', '请在原选项中用 r<关系ID> 指定线路。',
+                             selector=token, candidates=matches[:20])
         if matches:
-            return set(self.index.relation_way_ids(matches[0]['id']))
-        ways = self.store.named_ways(line)
+            return self.relation_tracks(matches[0]['id'], token)
+        ways = self.store.named_ways(text, field)
         if not ways:
-            raise QueryError('line_not_found', f'找不到线路：{line}')
+            raise QueryError('line_not_found', f'找不到线路：{token}', selector=token)
+        return ways
+
+    def relation_tracks(self, rid, token):
+        if rid not in self.index.relations:
+            raise QueryError('line_not_found', f'本地没有关系 r{rid}。', selector=token)
+        ways = set(self.index.relation_way_ids(rid))
+        if not ways:
+            raise QueryError('no_track', f'关系 r{rid} 在本地没有轨道成员。', selector=token)
         return ways
 
     def nearby(self, value, radius, mode, limit, avoid_service=False):
@@ -123,10 +154,10 @@ class Network:
         if isinstance(names, str):
             names = [names]
         if not isinstance(names, list) or len(names) > 20:
-            raise ValueError('线路偏好或排除项应为线路名或最多 20 个名称的数组。')
+            raise ValueError('线路偏好或排除项应为字符串或最多 20 项的字符串数组。')
         ways = set()
         for name in names:
-            ways.update(self.constraint({'line': name}))
+            ways.update(self.resolve_line(name))
         return ways
 
     def leg(self, leg, *, with_meta=False, diagnostics=False):
