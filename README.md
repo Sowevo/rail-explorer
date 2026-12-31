@@ -8,7 +8,13 @@
 
 ## 命令行与 AI Agent（试用版）
 
-**[给 Agent 的安装说明](https://github.com/Sowevo/rail-explorer/blob/feature/rail-cli-skill/docs/agent-install.md)** · 将此链接发给 Agent，按说明从 GitHub 下载并安装同一预发布的 CLI 和 Skill。
+**复制下面的提示词发给 AI Agent**，让它按照[安装指南](docs/agent-install.md)下载、安装并验证 CLI 和 Skill。
+
+```text
+请按照以下地址的说明，安装 Rail Explorer CLI 和 Skill，并完成安装验证。
+
+https://github.com/Sowevo/rail-explorer/blob/feature/rail-cli-skill/docs/agent-install.md
+```
 
 想在没有 Docker 或浏览器的环境中使用？见 [CLI 安装和小样本演示](docs/cli.md) 与 [Rail Explorer Skill](skills/rail-explorer/SKILL.md)。可查询本地车站、线路及附近轨道，混用车站和坐标规划行程，批量核查里程、换线和折返，分段导出 KML、GPX 或 GeoJSON。网页保留在线地点搜索，也可切换到本地车站或线路。新版数据库支持按 OSM 多语言名称和别名搜索。
 
