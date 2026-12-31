@@ -48,9 +48,10 @@ def parser():
         p.add_argument('query')
         p.add_argument('--limit', type=int, default=20)
     route = command('route', '单段轨迹草案')
-    route.add_argument('--from', dest='origin', required=True)
-    route.add_argument('--to', required=True)
-    route.add_argument('--via', action='append', default=[], help='按经过顺序重复指定站名或 ID，整段联合选轨')
+    point_help = '站名、OSM 站点 ID 或 WGS84 纬度,经度'
+    route.add_argument('--from', dest='origin', required=True, help=point_help)
+    route.add_argument('--to', required=True, help=point_help)
+    route.add_argument('--via', action='append', default=[], help='按经过顺序重复指定' + point_help)
     group = route.add_mutually_exclusive_group()
     group.add_argument('--line')
     group.add_argument('--relation-id', type=int)
@@ -186,7 +187,14 @@ def query(args, store, directory, region, spec):
 
 
 def main():
-    args = parser().parse_args()
+    # argparse 会把负纬度的坐标串当作选项，合并为 --from=-33.8,151.2。
+    argv = []
+    for arg in sys.argv[1:]:
+        if argv and argv[-1] in ('--from', '--to', '--via') and arg.startswith('-') and ',' in arg:
+            argv[-1] += '=' + arg
+        else:
+            argv.append(arg)
+    args = parser().parse_args(argv)
     try:
         result = dict(ok=True, **run(args))
     except QueryError as error:

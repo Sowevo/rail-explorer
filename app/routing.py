@@ -32,7 +32,7 @@ def search(records, query):
 
 def resolve_station(store, value):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError('站点必须为站名或要素 ID。')
+        raise ValueError('请指定站名、要素 ID 或 WGS84 坐标。')
     key = value.strip().casefold()
     records = list(store.station_records(key, exact=True))
     for r in records:
@@ -49,6 +49,27 @@ def resolve_station(store, value):
         raise QueryError('ambiguous_station', f'请用站点 ID 指定：{value}',
                          candidates=list(groups.values())[:20])
     return next(iter(groups.values()))
+
+
+def resolve_point(store, value):
+    """保留含逗号的站名，数字对和 JSON 数组按坐标解析。"""
+    message = '坐标应为 WGS84 纬度,经度，纬度范围 [-90,90]，经度范围 [-180,180]。'
+    if isinstance(value, str) and ',' in value:
+        parts = value.split(',')
+        try:
+            value = [float(part) for part in parts]
+        except ValueError:
+            if any(char.isalpha() for char in value):
+                return resolve_station(store, value)
+            raise QueryError('invalid_coordinate', message) from None
+    if not isinstance(value, list):
+        return resolve_station(store, value)
+    if (len(value) != 2 or any(type(x) not in (int, float) for x in value)
+            or not -90 <= value[0] <= 90 or not -180 <= value[1] <= 180):
+        raise QueryError('invalid_coordinate', message)
+    lat, lon = map(float, value)
+    return dict(kind='coordinate', id=None, name=f'{lat},{lon}', point=[lat, lon],
+                station=False, stop=False, stop_area=None)
 
 
 class Network:
@@ -82,8 +103,8 @@ class Network:
             raise ValueError('行程段格式错误或包含未知字段。')
         via = leg.get('via', [])
         if not isinstance(via, list) or len(via) > 50:
-            raise ValueError('via 应为最多 50 个站点的数组。')
-        stops = [resolve_station(self.store, v) for v in [leg.get('from'), *via, leg.get('to')]]
+            raise ValueError('via 应为最多 50 个车站或坐标的数组。')
+        stops = [resolve_point(self.store, v) for v in [leg.get('from'), *via, leg.get('to')]]
         mode = leg.get('mode')
         if mode not in (None, 'rail', 'subway', 'light_rail', 'monorail'):
             raise ValueError('未知轨道类型。')
@@ -93,8 +114,10 @@ class Network:
         choices = graph.candidates(stops)
         path, selected = graph.shortest(stops, choices)
         for station, option, options in zip(stops, selected, choices):
-            metres, wid, _ = option
+            metres, wid, vertex = option
             station.update(way_id=wid, offset_m=round(metres, 1))
+            if station.get('kind') == 'coordinate':
+                station['snapped_point'] = list(graph.point(vertex))
             if option != options[0]:
                 station['nearest_way_id'] = options[0][1]
         items = []
@@ -142,14 +165,16 @@ class LegGraph:
 
     def nearby_tracks(self, station):
         point = station['point']
+        radius = 100 if station.get('kind') == 'coordinate' else 500
         nearby = []
-        for wid in self.index.candidates(*point, 500):
+        for wid in self.index.candidates(*point, radius):
             if self.accepts(wid):
                 metres, projected, pos = self.p.projection(self.p.raw(wid), point)
-                if metres <= 500:
+                if metres <= radius:
                     nearby.append((metres, wid, pos, projected))
         if not nearby:
-            raise QueryError('no_track', f"{station['name']} 周围 500 米内没有符合约束的轨道。")
+            raise QueryError('no_track', f"{station['name']} 周围 {radius} 米内没有符合约束的轨道。",
+                             point=point, radius_m=radius)
         nearby.sort()
         best, first, *_ = nearby[0]
         if not self.mode:

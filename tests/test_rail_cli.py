@@ -84,6 +84,46 @@ class RailCliTests(unittest.TestCase):
         self.assertAlmostEqual(route['distance_m'], self.invoke('route', '--from', '起点',
                                                                '--to', '终点')['distance_m'], delta=.1)
 
+    def test_coordinate_route_matches_mixed_json(self):
+        route = self.invoke('route', '--from', '30.0001,120.002', '--via', '途经',
+                            '--via', '30, 120.014', '--to', '30,120.019', '--details',
+                            '--relation-id', '100', '--mode', 'rail')
+        spec = {'legs': [{'from': [30.0001, 120.002], 'via': ['n2', [30, 120.014]],
+                          'to': [30, 120.019], 'mode': 'rail', 'relation_id': 100}]}
+        self.assertEqual(route, self.invoke('build', '-', '--details', spec=spec))
+        leg = route['legs'][0]
+        first, station, via, end = leg['stations']
+        self.assertEqual(first['kind'], 'coordinate')
+        self.assertIsNone(first['id'])
+        self.assertEqual(first['point'], [30.0001, 120.002])
+        self.assertAlmostEqual(first['offset_m'], 11.1)
+        self.assertAlmostEqual(first['snapped_point'][0], 30)
+        self.assertEqual(station['id'], 'n2')
+        self.assertEqual(via['offset_m'], 0)
+        self.assertEqual(end['way_id'], 20)
+        self.assertEqual([x['way_id'] for x in leg['path']], [10, 20, 20])
+        self.assertAlmostEqual(leg['path'][0]['span'][0], .2)
+        self.assertAlmostEqual(leg['path'][1]['span'][1], .4)
+        self.assertEqual(leg['path'][1]['span'][1], leg['path'][2]['span'][0])
+        self.assertAlmostEqual(leg['path'][2]['span'][1], .9)
+
+    def test_coordinate_validation_and_radius(self):
+        for point in ([True, 120], [30], [30, 120, 5], ['30', 120], [30, None],
+                      [91, 0], [0, -181], 'NaN,120', '30,inf', '30,', '30,120,1'):
+            result = self.invoke('build', '-', spec={'legs': [{'from': '起点', 'via': [point],
+                                                               'to': '终点'}]}, ok=False)
+            self.assertEqual(result['code'], 'invalid_coordinate', point)
+        for point in ('30.001,120.005', '-33.8,151.2', '-90,-180'):
+            result = self.invoke('route', '--from', point, '--to', '终点', ok=False)
+            self.assertEqual(result['code'], 'no_track')
+            self.assertEqual(result['radius_m'], 100)
+        self.assertEqual(self.invoke('route', '--from', '30.00089,120.005', '--to', '终点')
+                         ['legs'][0]['stations'][0]['offset_m'], 99.0)
+        self.assertEqual(self.invoke('route', '--from', '30,120.018', '--to', '30,120.013',
+                                     ok=False)['code'], 'no_path')
+        self.assertEqual(self.invoke('route', '--from', '起点', '--via', '30,120',
+                                     '--to', '终点', ok=False)['code'], 'same_point')
+
     def test_errors_do_not_publish(self):
         for a, b, error in [('同名', '孤站', 'ambiguous_station'), ('n4', '终点', 'no_path'),
                             ('终点', '起点', 'no_path'), ('起点', '不存在', 'station_not_found')]:
