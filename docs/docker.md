@@ -165,3 +165,9 @@ RSS 只统计解析子进程，不包含容器文件缓存。
 网页采用单 worker，空闲内存不代表复杂寻路时的峰值；启动时会将全部索引加载为 Python 对象。
 这些数值只代表该服务器，不能推算 GitHub Actions 的网络速度或总耗时。
 每日更新需按上文手动启用。
+
+### 特性分支预发布
+
+只在 `feature/rail-cli-skill` 的推送提交信息包含 `[rail-preview]` 时触发 CLI Preview 的构建。两个独立任务从 Geofabrik 建中日库。发布任务校验两份产物，上传到 `rail-preview-<运行 ID>` 预发布，核对 GitHub 返回的各文件 SHA-256 后更新 `data-preview` 预发布清单。最后在无仓库、无凭据的新环境中下载安装，查询、更新、校验和导出中日 KML。可在 Actions 重跑失败任务。无需合并或运行正式发布工作流。
+
+从同一次预发布安装 wheel 和 Skill。该 wheel 的默认数据目录是 `~/.cache/rail-explorer-preview`，与正式版隔离。指定 `--db`、`--data-dir` 和 RAIL_DATA_DIR 的行为不变。此流程不推送镜像，不修改正式清单和 latest。

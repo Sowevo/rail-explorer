@@ -22,13 +22,20 @@ if __package__:
 else:
     from index_store import INDEX_FORMAT, read_metadata, validate_index, managed_path
 
-MANIFEST = 'https://github.com/Sowevo/rail-explorer/releases/download/data/manifest.json'
+try:
+    from ._preview import PREVIEW_REPO
+except ImportError:
+    PREVIEW_REPO = None
+
+CHANNEL = 'data-preview' if PREVIEW_REPO else 'data'
+REPO = PREVIEW_REPO or 'Sowevo/rail-explorer'
+MANIFEST = f'https://github.com/{REPO}/releases/download/{CHANNEL}/manifest.json'
 DAY = 86400
 ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, HTTPException, zipfile.BadZipFile, zlib.error, EOFError)
 
 
 def cache():
-    return Path.home() / '.cache' / 'rail-explorer'
+    return Path.home() / '.cache' / ('rail-explorer-preview' if PREVIEW_REPO else 'rail-explorer')
 
 
 def region_name(value):

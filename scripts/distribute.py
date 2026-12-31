@@ -74,10 +74,13 @@ def gh(*args):
     subprocess.run(['gh', 'release', *map(str, args)], check=True)
 
 
-def ensure_release(tag, revision, files, notes):
+def ensure_release(tag, revision, files, notes, *, preview=False):
     release = api('/tags/' + tag, missing=True)
     if release is None:
-        gh('create', tag, '--target', revision, '--latest=false', '--notes', notes, *files)
+        gh('create', tag, '--target', revision, '--latest=false', '--notes', notes,
+           *(['--prerelease'] if preview else []), *files)
+    elif bool(release['prerelease']) != preview:
+        raise ValueError(f'{tag} 发布通道不匹配。')
     else:
         names = {a['name'] for a in release['assets']}
         for path in files:
@@ -101,15 +104,18 @@ def publish_data(image, region, revision, export_index):
         return item
 
 
-def publish_manifest(updates, revision):
+def publish_manifest(updates, revision, *, preview=False):
+    channel = 'data-preview' if preview else 'data'
     if not updates:
         return
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'manifest.json'
-        previous = api('/tags/data', missing=True)
+        previous = api('/tags/' + channel, missing=True)
         doc = dict(version=1, regions={})
         if previous:
-            gh('download', 'data', '--pattern', path.name, '--dir', tmp)
+            if bool(previous.get('prerelease')) != preview:
+                raise ValueError('清单发布通道不匹配。')
+            gh('download', channel, '--pattern', path.name, '--dir', tmp)
             doc = json.loads(path.read_bytes())
             validate_manifest(doc)
         for region, item in updates.items():
@@ -122,17 +128,18 @@ def publish_manifest(updates, revision):
         if old != path.read_bytes():
             if previous:
                 try:
-                    gh('upload', 'data', path, '--clobber')
+                    gh('upload', channel, path, '--clobber')
                 except subprocess.CalledProcessError:
                     path.write_bytes(old)
-                    gh('upload', 'data', path, '--clobber')
+                    gh('upload', channel, path, '--clobber')
                     raise
             else:
-                gh('create', 'data', '--target', revision, '--latest=false', '--notes', LICENSE, path)
-        assets = api('/tags/data')['assets']
+                ensure_release(channel, revision, [path], LICENSE, preview=preview)
+        assets = api('/tags/' + channel)['assets']
         if not any(a['name'] == path.name and a['digest'] == 'sha256:' + digest(path) for a in assets):
             raise RuntimeError('上传后的清单校验失败。')
-        prune(doc['regions'])
+        if not preview:
+            prune(doc['regions'])
 
 
 def prune(regions):
@@ -147,13 +154,13 @@ def prune(regions):
                 gh('delete', tag, '--cleanup-tag', '--yes')
 
 
-def package_program(work):
-    subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-deps', '-w', str(work), str(ROOT)], check=True)
+def package_program(work, source=ROOT):
+    subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-deps', '-w', str(work), str(source)], check=True)
     wheel, = work.glob('rail_explorer-*.whl')
     skill = work / 'rail-explorer-skill.zip'
     with zipfile.ZipFile(skill, 'w', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(zipfile.ZipInfo('rail-explorer/SKILL.md'),
-                         (ROOT / 'skills/rail-explorer/SKILL.md').read_bytes(), zipfile.ZIP_DEFLATED)
+                         (source / 'skills/rail-explorer/SKILL.md').read_bytes(), zipfile.ZIP_DEFLATED)
     return wheel, skill
 
 

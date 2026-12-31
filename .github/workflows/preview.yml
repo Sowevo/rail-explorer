@@ -1,0 +1,104 @@
+name: CLI Preview
+on:
+  push:
+    branches: [feature/rail-cli-skill]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rail-cli-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  database:
+    if: github.ref == 'refs/heads/feature/rail-cli-skill' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[rail-preview]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [china, japan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: 下载 PBF、建立 SQLite 并验证
+        run: |
+          python -u app/rail_cli.py index --region ${{ matrix.region }} --data-dir "$RUNNER_TEMP/rail"
+          python -u scripts/preview.py database ${{ matrix.region }} "$RUNNER_TEMP/rail/current/rail.db"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: preview-${{ matrix.region }}
+          path: out/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: database
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      wheel: ${{ steps.release.outputs.wheel }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: preview-*
+          merge-multiple: true
+          path: out/
+      - name: 打包预览版 CLI 和 Skill
+        run: python scripts/preview.py package
+      - name: 上传并核验预发布资产
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -u scripts/preview.py publish
+
+  clean-install:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    env:
+      BASE: https://github.com/${{ github.repository }}/releases/download/${{ needs.publish.outputs.tag }}
+      WHEEL: ${{ needs.publish.outputs.wheel }}
+    steps:
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12'
+      - name: 从公开下载地址安装并验收，不检出仓库
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "$BASE/$WHEEL" -o "$WHEEL"
+          curl -fsSL --retry 5 --retry-all-errors "$BASE/rail-explorer-skill.zip" -o skill.zip
+          unzip -q skill.zip
+          test -s rail-explorer/SKILL.md
+          python -m venv env
+          source env/bin/activate
+          python -m pip install "./$WHEEL"
+          rail data list
+          rail station 北京南 --region china --limit 1
+          rail station 東京 --region japan --limit 1
+          rail data check
+          rail data update --all
+          rail validate --region china --offline
+          rail validate --region japan --offline
+          rail route --region china --from 北京南 --to 上海虹桥 --line 京沪高铁 --mode rail --offline --summary -o china.kml
+          rail route --region japan --from 湯河原 --to 真鶴 --mode rail --offline --summary -o japan.kml
+          test -s china.kml && test -s japan.kml
