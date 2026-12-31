@@ -1,6 +1,8 @@
 # Rail Explorer CLI 试用版
 
-无需启动网页、Docker、数据库或 Node.js。使用 Python 3.10+，建议 Python 3.12。在当前分支根目录安装到独立环境。
+推荐按 [README](../README.md#使用命令行) 安装预发布 wheel，可自动获取中国和日本数据库。使用 Python 3.10+，建议 Python 3.12，无需 Docker、Node.js 或独立数据库服务。
+
+如需开发或使用自有数据，在当前分支根目录安装源码到独立环境。
 
 ```bash
 python3 -m venv .venv
@@ -43,7 +45,7 @@ rail build journey.json --preview journey.png --size 1600x1200
 
 ## 预建库与自动更新（0.2.0a10 起）
 
-首次正式 program 发布后可使用 GitHub Releases 的预建库。在此之前请用已有 SQLite 或本地 PBF。无需 Docker 或 GitHub 令牌。
+[GitHub 预发布](https://github.com/Sowevo/rail-explorer/releases) 中的 wheel 默认读取 `data-preview` 清单。源码安装默认读取正式 `data` 清单。正式清单发布前，源码用户可使用本地数据库，或在运行下列示例前设置 `RAIL_MANIFEST_URL=https://github.com/Sowevo/rail-explorer/releases/download/data-preview/manifest.json`。无需 GitHub 令牌。
 
 ```sh
 rail data list                  # 发布地区、版本、压缩和解压字节数
@@ -59,7 +61,7 @@ rail data clean                 # 删除多余版本和断点文件，保留当�
 rail data remove japan          # 删除该地区的托管数据库及回退版本
 ```
 
-- station、line、route、nearby、build、batch 指定地区后可自动安装和更新。info 和 validate 仅查本地。默认目录为 `~/.cache/rail-explorer/<region>`，managed.json 同时记录当前和上一版本，managed 目录的文件以压缩包 SHA-256 命名。网页可将 RAIL_DATA_DIR 指向地区目录，更新后重启。
+- station、line、route、nearby、build、batch 指定地区后可自动安装和更新。info 和 validate 仅查本地。预发布 wheel 的默认目录为 `~/.cache/rail-explorer-preview/<region>`，源码安装为 `~/.cache/rail-explorer/<region>`，managed.json 同时记录当前和上一版本，managed 目录的文件以压缩包 SHA-256 命名。网页可将 RAIL_DATA_DIR 指向地区目录，更新后重启。
 - 默认数据日期满 7 天才检查更新，成功检查结果缓存 24 小时。设置 `RAIL_AUTO_UPDATE=1d` 可每天检查，never 禁止自动更新但仍允许首次安装。完全断网使用 `--offline` 或 `RAIL_OFFLINE=1`。自动更新失败在 stderr 提示并继续使用旧库，显式更新失败返回非零。标准输出为 JSON 或 JSONL。
 - 检查空间、断点续传（服务端不支持时重下）、验证 SHA-256、解压、核对地区/日期/格式、校验 SQLite 和空间索引后才切换。下载和解压期间需同时容纳压缩包、解压后的文件和旧库。每个地区独立加锁。下载的是 OSM 派生数据库，署名 © OpenStreetMap contributors，ODbL 1.0，Geofabrik 提供原始提取文件。
 - 显式 --db、--data-dir、RAIL_DATA_DIR 和自建库不触发自动管理。`rail data` 仅管理默认缓存。自建库与托管库使用不同目录。测试或镜像可用 RAIL_MANIFEST_URL 指定可信 HTTPS 清单，HTTP 仅限回环地址。SHA-256 依赖清单来源可信。
@@ -71,7 +73,7 @@ rail data remove japan          # 删除该地区的托管数据库及回退版�
 - `rail info --data-dir ./data` 的 database 字段给出数据库文件路径。目录可直接包含 rail.db，或通过 current 链接定位。网页设置 `RAIL_DATA_DIR` 为同一目录或单个数据库文件，安装网页依赖后执行 `python app/app.py`。只读目录请另设可写的 `RAIL_LOG_DIR`。
 - 本地文件用 `rail index example.osm.pbf --data-dir ./data/example`。下载和生成复用项目的建索引入口，需要 POSIX 文件锁，建议 Linux、macOS 或 WSL。
 - 中日全量数据用 `rail index --region china --data-dir ./my-china` 或 `rail index --region japan --data-dir ./my-japan`。首次会下载原始 PBF 并生成索引，需要数 GB 下载和额外的临时空间、内存。新索引验证通过后切换 current 并清理上一代。查询与导出可离线使用。更新前请结束同目录的查询。
-- 目录优先级依次为 `--data-dir`、`RAIL_DATA_DIR`、`~/.cache/rail-explorer/<region>`。缺省地区为 custom。显式目录是最终目录，地区参数会校验索引元数据。查询也可用 --db 直接指定文件，与 --data-dir 互斥。
+- 目录优先级依次为 `--data-dir`、`RAIL_DATA_DIR`、对应版本的默认地区目录。缺省地区为 custom。显式目录是最终目录，地区参数会校验索引元数据。查询也可用 --db 直接指定文件，与 --data-dir 互斥。
 
 ## 从行程 JSON 生成 KML
 
@@ -240,7 +242,7 @@ rail route --region china --mode rail --from 北京南 --via 济南西 --via 南
 
 站台或并行线路可能投影到错误股道，路线关系只约束允许的轨道集合。结果是候选范围内按综合成本推算的路径，不检查时刻表、真实交路和列车调度，不能用作实际乘车或行车依据。没有找到路径也不代表现实中不通。
 
-JSON 预览跳过轨道配色。导出 KML 时才读取展示属性，查询颜色只加载线路标签，并按数据库实例缓存标签和父关系。
+JSON 预览跳过轨道配色。导出 KML 或生成 PNG 时读取展示属性，查询颜色只加载线路标签，并按数据库实例缓存标签和父关系。
 
 ## Agent Skill 与验证
 
