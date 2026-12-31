@@ -50,7 +50,7 @@ def parser():
     route = command('route', '单段轨迹草案')
     route.add_argument('--from', dest='origin', required=True)
     route.add_argument('--to', required=True)
-    route.add_argument('--via', action='append', default=[])
+    route.add_argument('--via', action='append', default=[], help='按经过顺序重复指定站名或 ID，整段联合选轨')
     group = route.add_mutually_exclusive_group()
     group.add_argument('--line')
     group.add_argument('--relation-id', type=int)
@@ -173,11 +173,11 @@ def query(args, store, directory, region, spec):
         tracks.extend(dict(item, leg=index) for item in items)
     if args.output:
         write_kml(args.output, legs, tracks, spec.get('title', '轨道行程'))
-    warnings = ['OSM 轨道与最短路径推算，未核实车次、站台或调度。']
+    warnings = ['基于 OSM 轨道和站点偏移推算，未核实车次、站台或调度。']
     for leg in legs:
         for station in leg['stations']:
             if 'nearest_way_id' in station:
-                warnings.append(f"{station['name']} 最近轨道组合不通或绕行过远，"
+                warnings.append(f"{station['name']} 按全程里程和站点偏移综合选轨，"
                                 f"已从 w{station['nearest_way_id']} 改用 w{station['way_id']}。")
     return dict(result, legs=legs, distance_m=round(sum(x['distance_m'] for x in legs), 1),
                 output=str(args.output) if args.output else None, estimated=True,

@@ -74,6 +74,16 @@ class RailCliTests(unittest.TestCase):
             self.assertTrue(1400 < data['distance_m'] < 1500)
             self.assertIsNone(data['output'])
 
+    def test_ordered_via_matches_json_and_excludes_offset_cost(self):
+        route = self.invoke('route', '--from', '起点', '--via', '中间', '--via', '途经',
+                            '--to', '终点', '--details')
+        spec = {'legs': [{'from': '起点', 'via': ['中间', '途经'], 'to': '终点'}]}
+        self.assertEqual(route['legs'], self.invoke('build', '-', '--details', spec=spec)['legs'])
+        self.assertEqual([s['name'] for s in route['legs'][0]['stations']], ['起点', '中间', '途经', '终点'])
+        self.assertEqual([s['way_id'] for s in route['legs'][0]['path']], [10, 10, 20])
+        self.assertAlmostEqual(route['distance_m'], self.invoke('route', '--from', '起点',
+                                                               '--to', '终点')['distance_m'], delta=.1)
+
     def test_errors_do_not_publish(self):
         for a, b, error in [('同名', '孤站', 'ambiguous_station'), ('n4', '终点', 'no_path'),
                             ('终点', '起点', 'no_path'), ('起点', '不存在', 'station_not_found')]:

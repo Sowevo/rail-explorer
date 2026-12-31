@@ -63,7 +63,7 @@ class RailStoreTests(unittest.TestCase):
             self.assertAlmostEqual(leg['path'][0]['span'][1], 1.5)
             self.assertEqual(leg['path'][1]['span'][1], 1)
 
-    def test_station_track_retry_and_detour_limit(self):
+    def test_station_track_choice_and_detour_limit(self):
         # 甲站中心最近的股道必须向北绕行，稍远的股道可以直达乙。
         self.coords[2] = (35.5, 139.01)
         self.features[('n', 1)]['coords'] = (35.00001, 138.99995)
@@ -88,6 +88,51 @@ class RailStoreTests(unittest.TestCase):
             with self.assertRaises(QueryError) as caught:
                 Network(store).leg({'from': '甲', 'to': '乙'})
             self.assertEqual(caught.exception.code, 'detour_limit')
+
+    def test_via_selects_through_track_without_jumping(self):
+        # 最近支线单向进站，到站可行但出不去。较远的正线必须在同一投影处进出。
+        self.coords[9] = (35.0007, 139.02)
+        self.features[('n', 7)]['coords'] = (35.00069, 139.02)
+        self.data['way_to_nodes'][30] = [1, 9]
+        self.data['node_to_ways'][1].append(30)
+        self.data['node_to_ways'][9] = [30]
+        self.data['way_to_meta'][30] = dict(id=30, tags={'railway': 'rail', 'oneway': 'yes'})
+        self.data['way_to_meta'][10]['tags']['name'] = '正线'
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            network = Network(store)
+            spec = {'from': '甲', 'via': ['中'], 'to': '乙'}
+            leg, items = network.leg(spec)
+            via = leg['stations'][1]
+            self.assertEqual((via['nearest_way_id'], via['way_id']), (30, 10))
+            self.assertEqual([x['way_id'] for x in leg['path']], [10, 10])
+            self.assertEqual(items[0]['coords'][-1], items[1]['coords'][0])
+            self.assertAlmostEqual(distance(items[0]['coords'][-1], via['point']), via['offset_m'], delta=.05)
+            with self.assertRaisesRegex(QueryError, '重合'):
+                network.leg(dict(spec, via=['中', '中']))
+
+        # 删除相邻站同名正线的证据后，候选只剩断头支线，禁止站内跳轨。
+        del self.data['way_to_meta'][10]['tags']['name']
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            with self.assertRaises(QueryError) as caught:
+                Network(store).leg(spec)
+            self.assertEqual(caught.exception.code, 'no_path')
+
+    def test_shorter_route_wins_even_below_detour_limit(self):
+        # 原来最近组合也能在上限内到达。稍远的起终点可以共同选中一条平行直线。
+        self.coords[2] = (35.01, 139.01)
+        self.features[('n', 1)]['coords'] = (34.99999, 139)
+        self.features[('n', 5)]['coords'] = (34.99999, 139.04)
+        self.coords.update({9: (34.9999, 139), 11: (34.9999, 139.04)})
+        self.data['way_to_nodes'][30] = [9, 11]
+        self.data['node_to_ways'].update({9: [30], 11: [30]})
+        self.data['way_to_meta'][30] = dict(id=30, tags={'railway': 'rail'})
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            leg, _ = Network(store).leg({'from': '甲', 'to': '乙'})
+            self.assertEqual([s['way_id'] for s in leg['stations']], [30, 30])
+            self.assertEqual([s['nearest_way_id'] for s in leg['stations']], [10, 10])
 
     def test_spatial_and_relations(self):
         with RailStore(self.root) as store:

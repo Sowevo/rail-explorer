@@ -4,6 +4,7 @@ import heapq
 import itertools
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 
 if __package__:
     from .connection import ConnectionPlanner
@@ -88,24 +89,33 @@ class Network:
             raise ValueError('未知轨道类型。')
         allowed = self.constraint(leg)
         graph = LegGraph(self.planner, self.index, allowed, mode)
-        # 先登记所有候选投影，再展开压缩边。途经点固定，避免前后段在站内跳轨。
-        choices = [graph.candidates(s, i in (0, len(stops) - 1)) for i, s in enumerate(stops)]
-        path = []
-        for i, (starts, ends) in enumerate(itertools.pairwise(choices)):
-            direct = distance(stops[i]['point'], stops[i + 1]['point'])
-            limit = max(3 * direct, direct + 20000) if allowed is None else math.inf
-            segment, start, end = graph.connect(starts, ends, limit)
-            for station, selected, options in zip(stops[i:i+2], (start, end), (starts, ends)):
-                metres, wid, _ = selected
-                station.update(way_id=wid, offset_m=round(metres, 1))
-                if selected != options[0]:
-                    station['nearest_way_id'] = options[0][1]
-            path.extend(segment)
+        # 先登记全部投影，保证压缩边首次展开时已经包含途经站。
+        choices = graph.candidates(stops)
+        path, selected = graph.shortest(stops, choices)
+        for station, option, options in zip(stops, selected, choices):
+            metres, wid, _ = option
+            station.update(way_id=wid, offset_m=round(metres, 1))
+            if option != options[0]:
+                station['nearest_way_id'] = options[0][1]
         items = []
         for item in path:
             wid = item['way_id']
             items.append(dict(coords=self.planner.line(item), meta=self.index.track_meta(wid)))
         return {'name': ' → '.join(s['name'] for s in stops), 'mode': graph.mode, 'path': path, 'stations': stops}, items
+
+
+# 一次到站只计一次偏移，权重至少为 2 才能覆盖启发式中的进出站直线距离。
+OFFSET_WEIGHT = 10
+
+
+@dataclass(slots=True, eq=False)
+class Label:
+    stage: int  # 已选定的站点数
+    vertex: object
+    cost: float
+    segment: float  # 从上一站起算的真实轨道长度
+    parent: 'Label | None'
+    edge: tuple | None  # None 表示在原位置确认到站
 
 
 class LegGraph:
@@ -128,7 +138,7 @@ class LegGraph:
         return (not self.mode or tags.get('railway') == self.mode) and tags.get('service') not in (
             'yard', 'siding', 'spur', 'crossover')
 
-    def candidates(self, station, alternatives):
+    def nearby_tracks(self, station):
         point = station['point']
         nearby = []
         for wid in self.index.candidates(*point, 500):
@@ -142,16 +152,38 @@ class LegGraph:
         best, first, *_ = nearby[0]
         if not self.mode:
             self.mode = self.p.metadata[first]['tags'].get('railway')
-        # 精确落在轨道上的站点及明确的停靠点不移动。
-        count = 4 if alternatives and best > 0.01 and not station.get('stop') else 1
-        options = {}
-        for metres, wid, pos, projected in nearby:
-            if len(options) >= count or metres > best + 25:
-                break
-            if self.accepts(wid):
+        if best <= 0.01 or station.get('stop'):
+            return nearby[:1]
+        return [row for row in nearby if row[0] <= best + 100 and self.accepts(row[1])]
+
+    def candidates(self, stops):
+        tracks = [self.nearby_tracks(s) for s in stops]
+        choices = [dict() for _ in stops]
+        names = [set() for _ in stops]
+        for rows, options, lines in zip(tracks, choices, names):
+            for metres, wid, pos, projected in rows:
+                if len(options) >= 4 or metres > rows[0][0] + 25:
+                    break
                 vertex = self.anchor(wid, pos, projected)
                 options.setdefault(vertex, (metres, wid, vertex))
-        return list(options.values())
+                name = self.p.metadata[wid]['tags'].get('name')
+                if name:
+                    lines.add(name)
+
+        # 大站的正线可能在站场另一侧。只用相邻站初选的线路名补充，避免递归扩大范围。
+        for i, (rows, options) in enumerate(zip(tracks, choices)):
+            adjacent = set()
+            if i:
+                adjacent.update(names[i - 1])
+            if i + 1 < len(stops):
+                adjacent.update(names[i + 1])
+            for metres, wid, pos, projected in rows:
+                if len(options) >= 8:
+                    break
+                if self.p.metadata[wid]['tags'].get('name') in adjacent:
+                    vertex = self.anchor(wid, pos, projected)
+                    options.setdefault(vertex, (metres, wid, vertex))
+        return [list(options.values()) for options in choices]
 
     def anchor(self, wid, pos, projected):
         if abs(pos - round(pos)) < 1e-9:
@@ -189,62 +221,87 @@ class LegGraph:
                 if direction not in ('yes', '1', 'true'):
                     self.edges[v].append((u, metres, wid, b, a))
 
-    def connect(self, starts, ends, limit):
-        def priority(pair):
-            a, b = pair
-            name = self.p.metadata[a[1]]['tags'].get('name')
-            same = name and name == self.p.metadata[b[1]]['tags'].get('name')
-            return not same, a[0] + b[0]
+    def shortest(self, stops, choices):
+        """分层多源多目标 A*。到站只能在同一顶点进入下一层，也可继续寻找其他股道。"""
+        points = [s['point'] for s in stops]
+        targets = [{c[2]: c for c in options} for options in choices]
+        radii = [max(row[0] for row in options) for options in choices]
+        limits = [math.inf] * len(stops)
+        suffix = [0.0] * len(stops)
+        for i in range(len(stops) - 1, 0, -1):
+            if choices[i - 1][0][2] == choices[i][0][2]:
+                raise QueryError('same_point', '相邻站点投影重合，请核对站点与线路。')
+            direct = distance(points[i - 1], points[i])
+            if self.allowed is None:
+                limits[i] = max(3 * direct, direct + 20000)
+            suffix[i - 1] = direct + suffix[i]
 
-        # 最近组合优先。失败才尝试同名轨道及偏移较小的其他组合。
-        pairs = itertools.product(starts, ends)
-        first = next(pairs)
-        failure = None
-        for a, b in [first, *sorted(pairs, key=priority)]:
-            if failure and a[2] == b[2]:
-                continue
-            try:
-                return self.shortest(a[2], b[2], limit), a, b
-            except QueryError as error:
-                if error.code not in ('no_path', 'detour_limit'):
-                    raise
-                if failure is None or error.code == 'detour_limit':
-                    failure = error.with_traceback(None)
-        raise failure
-
-    def shortest(self, start, goal, limit):
-        if start == goal:
-            raise QueryError('same_point', '相邻站点投影重合，请核对站点与线路。')
         serial = itertools.count()
-        queue = [(0, next(serial), 0, start)]
-        costs, previous = {start: 0}, {}
+        queue, labels = [], {}
+        limited = set()
+
+        def offer(label):
+            i, u = label.stage, label.vertex
+            # 同一点的低成本路径可能已用完本段绕行额度。保留成本和里程互不支配的方案。
+            key = (i, u)
+            current = labels.get(key, ())
+            bounded = i < len(stops) and math.isfinite(limits[i])
+            if any(x.cost <= label.cost and (not bounded or x.segment <= label.segment)
+                   for x in current):
+                return
+            estimate = label.cost
+            if i < len(stops):
+                remaining = distance(self.point(u), points[i])
+                if bounded and label.segment + max(0, remaining - radii[i]) > limits[i]:
+                    limited.add(i)
+                    return
+                # 经剩余各站中心的折线是下界，每站进出中心的额外距离由偏移惩罚覆盖。
+                estimate += remaining + suffix[i]
+            labels[key] = [x for x in current if x.cost < label.cost or
+                           (bounded and x.segment < label.segment)] + [label]
+            heapq.heappush(queue, (estimate, next(serial), label))
+
+        for metres, _, vertex in choices[0]:
+            offer(Label(1, vertex, OFFSET_WEIGHT * metres, 0, None, None))
+        visited = 0
         while queue:
-            estimate, _, cost, u = heapq.heappop(queue)
-            if cost != costs[u]:
+            _, _, label = heapq.heappop(queue)
+            i, u = label.stage, label.vertex
+            if label not in labels[i, u]:
                 continue
-            if estimate > limit:
-                raise QueryError('detour_limit', '在绕行上限内未找到路径，请指定线路或途经站。',
-                                 limit_m=round(limit, 1))
-            if u == goal:
-                break
-            if len(costs) > 500000:
-                raise QueryError('search_limit', '搜索超过 50 万节点，请指定线路或途经站。')
+            if i == len(stops):
+                return self.trace(label, targets)
+            visited += 1
+            if visited > 500000:
+                raise QueryError('search_limit', '搜索超过 50 万个状态，请指定线路或拆分行程。')
+            if u in targets[i] and label.segment > 0:
+                cost = label.cost + OFFSET_WEIGHT * targets[i][u][0]
+                offer(Label(i + 1, u, cost, 0, label, None))
             for wid in ([u[0]] if isinstance(u, tuple) else sorted(self.p.node_ways.get(u, ()))):
                 self.expand(wid)
             for v, length, wid, a, b in self.edges[u]:
-                new = cost + length
-                if new < costs.get(v, math.inf):
-                    costs[v] = new
-                    previous[v] = u, wid, a, b
-                    score = new + distance(self.point(v), self.point(goal))
-                    heapq.heappush(queue, (score, next(serial), new, v))
-        else:
-            raise QueryError('no_path', '选定轨道之间没有找到连通路径，请检查方向、线路或拆分换乘。')
-        reverse = []
-        while goal != start:
-            goal, wid, a, b = previous[goal]
-            if reverse and reverse[-1]['way_id'] == wid and reverse[-1]['span'][0] == b:
-                reverse[-1]['span'][0] = a
+                offer(Label(i, v, label.cost + length, label.segment + length, label, (wid, a, b)))
+
+        if limited:
+            i = max(limited)
+            raise QueryError('detour_limit', '在绕行上限内未找到路径，请指定线路或途经站。',
+                             limit_m=round(limits[i], 1), segment=i)
+        raise QueryError('no_path', '选定轨道之间没有找到连通路径，请检查方向、线路或拆分换乘。')
+
+    @staticmethod
+    def trace(label, targets):
+        reverse, selected = [], []
+        merge = False
+        while label is not None:
+            if label.edge is None:
+                selected.append(targets[label.stage - 1][label.vertex])
+                merge = False  # 保留途经站两侧的截取位置
             else:
-                reverse.append({'way_id': wid, 'span': [a, b]})
-        return reverse[::-1]
+                wid, a, b = label.edge
+                if merge and reverse[-1]['way_id'] == wid and reverse[-1]['span'][0] == b:
+                    reverse[-1]['span'][0] = a
+                else:
+                    reverse.append({'way_id': wid, 'span': [a, b]})
+                merge = True
+            label = label.parent
+        return reverse[::-1], selected[::-1]
