@@ -3,6 +3,11 @@ on:
   push:
     branches: [feature/rail-cli-skill]
   workflow_dispatch:
+    inputs:
+      rebuild_data:
+        type: boolean
+        description: 从 Geofabrik 重建并发布中日库
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +18,7 @@ concurrency:
 
 jobs:
   database:
-    if: github.ref == 'refs/heads/feature/rail-cli-skill' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[rail-preview]'))
+    if: github.ref == 'refs/heads/feature/rail-cli-skill' && (inputs.rebuild_data || contains(github.event.head_commit.message, '[rail-preview-data]'))
     strategy:
       fail-fast: false
       matrix:
@@ -44,11 +49,17 @@ jobs:
 
   publish:
     needs: database
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/feature/rail-cli-skill' &&
+      (needs.database.result == 'success' ||
+       (needs.database.result == 'skipped' &&
+        (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[rail-preview]'))))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     outputs:
+      rebuilt: ${{ needs.database.result }}
       wheel: ${{ steps.release.outputs.wheel }}
       tag: ${{ steps.release.outputs.tag }}
     steps:
@@ -59,6 +70,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v8.0.2
+        if: needs.database.result == 'success'
         with:
           pattern: preview-*
           merge-multiple: true
@@ -69,10 +81,11 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -u scripts/preview.py publish
+        run: python -u scripts/preview.py publish ${{ needs.database.result == 'success' && 'rebuild' || 'reuse' }}
 
   clean-install:
     needs: publish
+    if: "!cancelled() && needs.publish.result == 'success'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions: {}
@@ -94,6 +107,10 @@ jobs:
           python -m pip install "./$WHEEL"
           rail preview --help
           rail data list
+      - name: 验证新建的中日数据库
+        if: needs.publish.outputs.rebuilt == 'success'
+        run: |
+          source env/bin/activate
           rail station 北京南 --region china --limit 1
           rail station 東京 --region japan --limit 1
           rail data check

@@ -168,6 +168,9 @@ RSS 只统计解析子进程，不包含容器文件缓存。
 
 ### 特性分支预发布
 
-只在 `feature/rail-cli-skill` 的推送提交信息包含 `[rail-preview]` 时触发 CLI Preview 的构建。两个独立任务从 Geofabrik 建中日库。发布任务校验两份产物，上传到 `rail-preview-<运行 ID>` 预发布，核对 GitHub 返回的各文件 SHA-256 后更新 `data-preview` 预发布清单。最后在无仓库、无凭据的新环境中下载安装，查询、更新、校验和导出中日 KML。可在 Actions 重跑失败任务。无需合并或运行正式发布工作流。
+CLI Preview 只允许 `feature/rail-cli-skill` 发布，按推送提交信息选择模式。
+
+- `[rail-preview]` 仅发布 CLI 和 Skill。读取 data-preview 的 manifest.json 确认两国格式兼容，验收时仅查清单。无 PBF 或数据库下载。清单缺失或不兼容时停止。
+- `[rail-preview-data]` 显式重建中日库，连同程序发布到预发布，核对摘要后更新 data-preview 清单，并从空环境下载两国数据库验证寻路和导出。首次建库或升级索引格式时使用此模式。
 
 从同一次预发布安装 wheel 和 Skill。该 wheel 的默认数据目录是 `~/.cache/rail-explorer-preview`，与正式版隔离。指定 `--db`、`--data-dir` 和 RAIL_DATA_DIR 的行为不变。此流程不推送镜像，不修改正式清单和 latest。

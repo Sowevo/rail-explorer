@@ -7,8 +7,9 @@ import sys
 from tempfile import TemporaryDirectory
 import tomllib
 
-from distribute import (LICENSE, ROOT, archive, digest, ensure_release, package_program,
+from distribute import (LICENSE, ROOT, archive, digest, ensure_release, gh, package_program,
                         publish_manifest, read_metadata, validate_manifest)
+from index_store import INDEX_FORMAT
 
 OUT = Path('out')
 REGIONS = ('china', 'japan')
@@ -43,31 +44,48 @@ def package(repo, run):
         return package_program(OUT.absolute(), source)
 
 
-def publish(repo, run):
+def existing_data():
+    # 只检查清单，不访问 Geofabrik、不下载数据库，也不修改 data-preview。
+    with TemporaryDirectory() as folder:
+        gh('download', 'data-preview', '--pattern', 'manifest.json', '--dir', folder)
+        items = validate_manifest(json.loads((Path(folder) / 'manifest.json').read_bytes()))
+    for region in REGIONS:
+        item = items.get(region, {})
+        if item.get('index_format') != INDEX_FORMAT or item.get('name_index') != 1:
+            raise ValueError(f'{region} 缺失或不兼容，请显式执行 [rail-preview-data]。')
+        print(f'{region} 复用 {item["build_id"]}', flush=True)
+    return items
+
+
+def publish(repo, run, rebuild):
     tag = f'rail-preview-{run}'
     revision = os.environ['GITHUB_SHA']
     wheel, = OUT.glob('rail_explorer-*.whl')
     files = [wheel, OUT / 'rail-explorer-skill.zip']
-    items = {}
-    for region in REGIONS:
-        path = OUT / f'{region}.zip'
-        item = json.loads((OUT / f'{region}.json').read_bytes())
-        if digest(path) != item['sha256'] or path.stat().st_size != item['compressed_size']:
-            raise ValueError(f'{region} 构建产物校验失败。')
-        item['url'] = f'https://github.com/{repo}/releases/download/{tag}/{path.name}'
-        items[region] = item
-        files.append(path)
-    doc = dict(version=1, regions=items)
-    validate_manifest(doc)
-    manifest = OUT / 'manifest.json'
-    manifest.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding='utf-8')
-    files.append(manifest)
+    if rebuild:
+        items = {}
+        for region in REGIONS:
+            path = OUT / f'{region}.zip'
+            item = json.loads((OUT / f'{region}.json').read_bytes())
+            if digest(path) != item['sha256'] or path.stat().st_size != item['compressed_size']:
+                raise ValueError(f'{region} 构建产物校验失败。')
+            item['url'] = f'https://github.com/{repo}/releases/download/{tag}/{path.name}'
+            items[region] = item
+            files.append(path)
+        doc = dict(version=1, regions=items)
+        validate_manifest(doc)
+        manifest = OUT / 'manifest.json'
+        manifest.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding='utf-8')
+        files.append(manifest)
+    else:
+        items = existing_data()
     notes = (f'Rail Explorer 预览版，来自 feature/rail-cli-skill 提交 {revision}。\n\n'
              f'安装后运行 `rail data list`。首次查询自动下载预览数据库。\n\n'
              f'`python -m pip install https://github.com/{repo}/releases/download/{tag}/{wheel.name}`\n\n'
              + '\n'.join(f'- {r} {item["data_date"]}' for r, item in items.items()) + '\n\n' + LICENSE)
     ensure_release(tag, revision, files, notes, preview=True)
-    publish_manifest(items, revision, preview=True)
+    if rebuild:
+        publish_manifest(items, revision, preview=True)
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fp:
         print(f'tag={tag}\nwheel={wheel.name}', file=fp)
 
@@ -80,6 +98,8 @@ if __name__ == '__main__':
     elif sys.argv[1] == 'package':
         package(repo, run)
     elif sys.argv[1] == 'publish' and os.environ['GITHUB_REF'] == 'refs/heads/feature/rail-cli-skill':
-        publish(repo, run)
+        if sys.argv[2:] not in (['reuse'], ['rebuild']):
+            raise SystemExit('请指定 reuse 或 rebuild。')
+        publish(repo, run, sys.argv[2] == 'rebuild')
     else:
         raise SystemExit('仅允许特性分支执行预发布。')
