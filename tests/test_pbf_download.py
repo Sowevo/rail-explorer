@@ -49,20 +49,30 @@ class DownloadTests(unittest.TestCase):
                 probe = requested == 'bytes=0-0'
                 with test.lock:
                     test.requests.append(requested)
+                    conflict = (test.mode in ('mixed200', 'mixed206') and
+                                requested == 'bytes=0-1048575' and test.requests.count(requested) == 1)
                     if test.mode == 'interrupt' and not probe:
                         if test.partial_sent:
                             self.send_error(503)
                             return
                         test.partial_sent = True
                 ranged = bool(requested) and test.mode != 'stream'
+                if conflict and test.mode == 'mixed200':
+                    ranged = False
+                if not probe and test.mode in ('ignore-range', 'changed', 'short'):
+                    ranged = False
+                if not probe and test.mode == 'changed':
+                    test.etag = '"version-3"'
                 start, end = 0, len(test.body) - 1
+                if not probe and test.mode == 'short':
+                    end -= 1
                 if ranged:
                     first, last = requested.removeprefix('bytes=').split('-')
                     start, end = int(first), int(last)
                 self.send_response(206 if ranged else 200)
                 self.send_header('Content-Length', str(end - start + 1))
                 if test.etag:
-                    self.send_header('ETag', test.etag)
+                    self.send_header('ETag', '"other"' if conflict else test.etag)
                 if ranged:
                     reported_start = start + 1 if test.mode == 'bad-range' and not probe else start
                     self.send_header('Content-Range', f'bytes {reported_start}-{end}/{len(test.body)}')
@@ -146,6 +156,62 @@ class DownloadTests(unittest.TestCase):
         self.etag = '"version-2"'
         self.body = b'Y' * len(self.body)
         self.assertEqual(downloader.download_pbf(self.url).read_bytes(), self.body)
+
+    def test_only_conflicting_part_retried(self):
+        for mode in ('mixed200', 'mixed206'):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.requests.clear()
+                target = downloader.download_pbf(self.url + '?' + mode)
+                self.assertEqual(target.read_bytes(), self.body)
+                self.assertCountEqual(self.requests, ['bytes=0-0', 'bytes=0-1048575',
+                    'bytes=0-1048575', 'bytes=1048576-2097151', 'bytes=2097152-3145727'])
+
+    def test_snapshot_fallback_rejects_other_validator(self):
+        self.mode = 'changed'
+        info = downloader._probe(self.url)
+        info['snapshot'] = self.url.replace('/redirect', '/file')
+        with patch.object(downloader.time, 'sleep'), patch.object(downloader, '_probe', return_value=info):
+            with self.assertRaises(downloader._RangeConflict):
+                downloader.download_pbf(self.url)
+        self.assertFalse(list(self.directory.glob('rail/*/source.osm.pbf')))
+        self.assertEqual(info['validator'], ['ETag', '"version-1"'])
+        self.assertEqual(self.requests.count(None), 3)
+
+    def test_vote_counts_each_node_once(self):
+        def sample(node, tag):
+            return dict(snapshot='fixed', validator=['ETag', tag], size=5, ranged=True), node
+        samples = [sample('proxy15', 'A') for _ in range(7)]
+        samples.extend([sample('proxy11', 'B'), sample('proxy12', 'B')])
+        with patch.object(downloader, '_probe_once', side_effect=samples):
+            self.assertEqual(downloader._probe(self.url)['validator'], ['ETag', 'B'])
+
+    def test_tie_chooses_only_once_among_leaders(self):
+        samples = [(dict(snapshot='fixed', validator=['ETag', tag], size=5, ranged=True), node)
+                   for node, tag in enumerate('AABBC', 1)]
+        with patch.object(downloader, '_probe_once', side_effect=samples), patch.object(
+                downloader.random, 'choice', return_value=('B', 5)) as choose:
+            self.assertEqual(downloader._probe(self.url)['validator'], ['ETag', 'B'])
+            choose.assert_called_once_with([('A', 5), ('B', 5)])
+
+    def test_range_ignored_after_probe_uses_one_full_download(self):
+        self.mode = 'ignore-range'
+        target = downloader.download_pbf(self.url)
+        self.assertEqual(target.read_bytes(), self.body)
+        self.assertEqual(self.requests.count(None), 1)
+        self.assertFalse(list(target.parent.glob('*.partial')))
+
+    def test_fallback_rejects_changed_version_or_short_body(self):
+        target = downloader.download_pbf(self.url)
+        original = target.read_bytes()
+        self.body = b'X' * len(original)
+        for mode in ('changed', 'short'):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.etag = '"version-2"'
+                with self.assertRaises(ValueError):
+                    downloader.download_pbf(self.url)
+                self.assertEqual(target.read_bytes(), original)
 
     def test_no_range_support_uses_single_stream(self):
         self.mode = 'stream'

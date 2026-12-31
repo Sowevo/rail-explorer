@@ -1,5 +1,6 @@
 """PBF下载：系统下载目录、HTTP重定向、分段并发及可验证的断点续传。"""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import fcntl
@@ -8,10 +9,12 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 from threading import Event
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -22,6 +25,10 @@ MAX_CONNECTIONS = 16
 MIN_PART_SIZE = 1024 * 1024
 BUFFER_SIZE = 256 * 1024
 TIMEOUT = 30
+
+
+class _RangeConflict(ValueError):
+    """当前响应无法安全追加到已有分段。"""
 
 
 def get_download_dir():
@@ -70,7 +77,7 @@ def _validator(response):
     return ['Last-Modified', modified] if modified else None
 
 
-def _probe(url):
+def _probe_once(url):
     # GET探测兼容不支持HEAD的服务器；urllib自动跟随重定向。
     with _open(url, {'Range': 'bytes=0-0'}) as response:
         ranged = response.status == 206
@@ -83,7 +90,54 @@ def _probe(url):
             size = int(length) if length else None
         else:
             raise ValueError(f'不支持的HTTP状态：{response.status}')
-        return {'version': 1, 'url': url, 'size': size, 'ranged': ranged, 'validator': _validator(response)}
+        info = {'version': 1, 'url': url, 'size': size, 'ranged': ranged, 'validator': _validator(response)}
+
+        # 仅固定公开的日期快照，不保存通用重定向地址中的临时凭据。
+        final = response.geturl()
+        if re.fullmatch(r'https://download\.geofabrik\.de/[\w/-]+-\d{6}\.osm\.pbf', final):
+            info['snapshot'] = final
+        match = re.search(r'\bdownload-proxy[0-9]+\b',
+                          response.headers.get('Cache-Status', '') or response.headers.get('Via', ''))
+        return info, match.group() if match else None
+
+
+def _probe(url):
+    info, node = _probe_once(url)
+    if 'snapshot' not in info or not info['ranged']:
+        return info
+
+    # 同一日期快照，每个可识别的缓存节点只投一次票。
+    votes = {}
+    for attempt in range(9):
+        if attempt == 0:
+            sample = info
+        else:
+            try:
+                sample, node = _probe_once(info['snapshot'])
+            except (OSError, URLError, http.client.HTTPException, ValueError):
+                continue
+        validator = sample['validator']
+        if (not node or sample.get('snapshot') != info['snapshot'] or not sample['ranged']
+                or not validator or validator[0] != 'ETag'):
+            continue
+        votes.setdefault(node, (validator[1], sample['size']))
+        if len(votes) == 5:
+            break
+
+    if not votes:
+        # 无法识别节点时，仍可用首次探测的强 ETag；否则仅完整下载。
+        if not info['validator'] or info['validator'][0] != 'ETag':
+            info['ranged'] = False
+        print('没有可识别的 ETag 投票节点，沿用首次探测结果。', file=sys.stderr)
+        return info
+
+    counts = Counter(votes.values())
+    highest = max(counts.values())
+    leaders = [pair for pair, count in counts.items() if count == highest]
+    tag, size = leaders[0] if len(leaders) == 1 else random.choice(leaders)
+    info.update(validator=['ETag', tag], size=size)
+    print(f'ETag 投票：{votes!r}，选中 {tag!r}（{highest}/{len(votes)}）', file=sys.stderr)
+    return info
 
 
 @contextmanager
@@ -118,15 +172,18 @@ def _download_part(url, path, start, end, info, progress, stop):
             headers['If-Range'] = info['validator'][1]
         try:
             with _open(url, headers) as response:
-                if response.status != 206:
-                    raise ValueError('服务器不再接受分段请求或远端文件已变化，请重新运行下载')
+                if response.status not in (200, 206):
+                    raise ValueError(f'分段请求返回异常状态：{response.status}')
+                expected = info['validator']
+                actual = _validator(response)
+                if 'snapshot' in info and response.geturl() != info['snapshot']:
+                    raise _RangeConflict('数据快照地址发生变化')
+                if response.status == 200 or (expected and actual != expected):
+                    node = response.headers.get('Cache-Status', 'unknown').split(';')[0]
+                    raise _RangeConflict(
+                        f'{node!r} HTTP {response.status}，预期 {expected!r}，收到 {actual!r}')
                 if _content_range(response) != (start + offset, end, info['size']):
                     raise ValueError('服务器返回的分段范围不一致，停止下载')
-                if info['validator']:
-                    key, value = info['validator']
-                    actual = response.headers.get(key)
-                    if actual is not None and actual != value:
-                        raise ValueError('远端文件版本已变化，请重新运行下载')
                 remaining = end - start + 1 - offset
                 with path.open('ab') as output:
                     while remaining and not stop.is_set():
@@ -140,6 +197,12 @@ def _download_part(url, path, start, end, info, progress, stop):
                     path.unlink()
                     raise ValueError('服务器返回了超出请求范围的数据')
             return
+        except _RangeConflict as error:
+            print(f"跳过 {headers['Range']} 的响应（第 {attempt + 1}/3 次）：{error}", flush=True)
+            if attempt == 2:
+                raise
+            if stop.wait(attempt + 1):
+                return
         except (OSError, URLError, http.client.HTTPException) as error:
             if attempt == 2:
                 raise RuntimeError('下载失败，进度已保留；用同一链接重试即可续传') from error
@@ -183,12 +246,26 @@ def _download_ranges(url, directory, info):
 
 
 def _download_stream(url, directory, info):
-    print('服务器不支持分段下载，改用单连接完整下载。')
+    print('改用单连接完整下载。', flush=True)
     target = directory / 'source.osm.pbf.partial'
+    for attempt in range(3):
+        try:
+            return _stream_once(url, target, info)
+        except _RangeConflict:
+            if attempt == 2:
+                raise
+            time.sleep(attempt + 1)
+
+
+def _stream_once(url, target, info):
     with _open(url) as response:
         if response.status != 200:
             raise ValueError(f'不支持的HTTP状态：{response.status}')
+        if 'snapshot' in info and response.geturl() != info['snapshot']:
+            raise ValueError('数据快照地址发生变化')
         if info['validator'] and _validator(response) != info['validator']:
+            if 'snapshot' in info:
+                raise _RangeConflict('完整下载版本与选定版本不符，保留原文件')
             raise ValueError('远端文件版本已变化，请重新运行下载')
         length = response.headers.get('Content-Length')
         size = int(length) if length else None
@@ -198,7 +275,8 @@ def _download_stream(url, directory, info):
                 output.write(chunk)
                 received += len(chunk)
                 progress.update(len(chunk))
-        if received == 0 or (size is not None and received != size):
+        if received == 0 or any(expected is not None and received != expected
+                                for expected in (size, info['size'])):
             raise ValueError('下载文件为空或长度不完整，请重试')
     return target
 
@@ -210,6 +288,7 @@ def download_pbf(url):
     print(f'下载文件：{destination}', flush=True)
     with _download_lock(directory):
         info = _probe(url)
+        url = info.get('snapshot', url)
         state_path = directory / 'download.json'
         try:
             saved = json.loads(state_path.read_text(encoding='utf-8'))
@@ -226,8 +305,15 @@ def download_pbf(url):
         if not info['validator']:
             print('服务器未提供文件版本标识；本次重新下载，避免混用旧数据。')
         _save_state(state_path, {'source': info, 'complete': False})
-        downloaded = (_download_ranges(url, directory, info) if info['ranged']
-                      else _download_stream(url, directory, info))
+        if info['ranged']:
+            try:
+                downloaded = _download_ranges(url, directory, info)
+            except _RangeConflict as error:
+                print(error, flush=True)
+                # 分段线程已退出，重新请求完整文件并校验探测到的版本和长度。
+                downloaded = _download_stream(url, directory, info)
+        else:
+            downloaded = _download_stream(url, directory, info)
         downloaded.replace(destination)
         _save_state(state_path, {'source': info, 'complete': True, 'downloaded_size': destination.stat().st_size})
         for part in directory.glob('*.partial'):
