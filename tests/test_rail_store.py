@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from index_store import DATABASE, build_database, validate_index
 from rail_store import RailStore, RailStations
-from routing import Network
+from routing import Network, QueryError
 from stations import distance
 
 
@@ -62,6 +62,32 @@ class RailStoreTests(unittest.TestCase):
             leg, _ = graph.leg({'from':'乙', 'via':['半'], 'to':'中'})
             self.assertAlmostEqual(leg['path'][0]['span'][1], 1.5)
             self.assertEqual(leg['path'][1]['span'][1], 1)
+
+    def test_station_track_retry_and_detour_limit(self):
+        # 甲站中心最近的股道必须向北绕行，稍远的股道可以直达乙。
+        self.coords[2] = (35.5, 139.01)
+        self.features[('n', 1)]['coords'] = (35.00001, 138.99995)
+        self.coords[9] = (34.99993, 139)
+        self.data['way_to_nodes'][30] = [9, 5]
+        self.data['node_to_ways'].update({9: [30], 5: [10, 30]})
+        self.data['way_to_meta'][30] = dict(id=30, tags={'railway': 'rail'})
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            network = Network(store)
+            for start, end, i in [('甲', '乙', 0), ('乙', '甲', 1)]:
+                leg, _ = network.leg({'from': start, 'to': end})
+                self.assertEqual([item['way_id'] for item in leg['path']], [30])
+                self.assertEqual(leg['stations'][i]['nearest_way_id'], 10)
+                self.assertEqual(leg['stations'][i]['way_id'], 30)
+            leg, _ = network.leg({'from': '甲', 'to': '乙', 'relation_id': 100})
+            self.assertEqual([item['way_id'] for item in leg['path']], [10])
+
+        self.coords[9] = (34.999, 139)
+        build_database(self.root, **self.data)
+        with RailStore(self.root) as store:
+            with self.assertRaises(QueryError) as caught:
+                Network(store).leg({'from': '甲', 'to': '乙'})
+            self.assertEqual(caught.exception.code, 'detour_limit')
 
     def test_spatial_and_relations(self):
         with RailStore(self.root) as store:

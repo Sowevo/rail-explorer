@@ -31,5 +31,5 @@ description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，�
 ```
 
 - 先执行 `rail build journey.json`。标准输出是 JSON，进度在标准错误。检查退出码、ok、各段 stations、offset_m、distance_m 和 warnings。核对站点是否落在预期线路，特别留意远距离吸附和绕路。需要排查再加 `--details` 获取 way_id 和截取位置。
-- 若为 ambiguous_station，用 candidates 的 n 或 w 前缀 ID 替换站名。ambiguous_line 需用 relation_id 替代 line。no_track、no_path、search_limit 时核实方向、线路、索引范围和途经点。不要删除用户约束来强行出图，不要跨断点补直线。
+- 若为 ambiguous_station，用 candidates 的 n 或 w 前缀 ID 替换站名。ambiguous_line 需用 relation_id 替代 line。若有 nearest_way_id，核对改选后的 way_id 是否属于预期线路。detour_limit 表示在绕行上限内未找到路径。no_track、no_path、detour_limit、search_limit 时核实方向、线路、索引范围和途经点。不要删除用户约束来强行出图，不要跨断点补直线。
 - 核实后运行 `rail build journey.json -o journey.kml`，输出路径必须是新文件。确认返回成功且文件存在，交付 KML 和可复现的行程 JSON，说明地图日期、推算距离、未确定之处及 © OpenStreetMap contributors（https://www.openstreetmap.org/copyright）。

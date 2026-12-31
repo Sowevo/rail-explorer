@@ -88,10 +88,19 @@ class Network:
             raise ValueError('未知轨道类型。')
         allowed = self.constraint(leg)
         graph = LegGraph(self.planner, self.index, allowed, mode)
-        anchors = [graph.anchor(s) for s in stops]
+        # 先登记所有候选投影，再展开压缩边。途经点固定，避免前后段在站内跳轨。
+        choices = [graph.candidates(s, i in (0, len(stops) - 1)) for i, s in enumerate(stops)]
         path = []
-        for start, end in itertools.pairwise(anchors):
-            path.extend(graph.shortest(start, end))
+        for i, (starts, ends) in enumerate(itertools.pairwise(choices)):
+            direct = distance(stops[i]['point'], stops[i + 1]['point'])
+            limit = max(3 * direct, direct + 20000) if allowed is None else math.inf
+            segment, start, end = graph.connect(starts, ends, limit)
+            for station, selected, options in zip(stops[i:i+2], (start, end), (starts, ends)):
+                metres, wid, _ = selected
+                station.update(way_id=wid, offset_m=round(metres, 1))
+                if selected != options[0]:
+                    station['nearest_way_id'] = options[0][1]
+            path.extend(segment)
         items = []
         for item in path:
             wid = item['way_id']
@@ -119,22 +128,32 @@ class LegGraph:
         return (not self.mode or tags.get('railway') == self.mode) and tags.get('service') not in (
             'yard', 'siding', 'spur', 'crossover')
 
-    def anchor(self, station):
+    def candidates(self, station, alternatives):
         point = station['point']
-        # 只在车站附近筛选符合本段约束的轨道，不受网页查询结果数量限制。
-        best = None
+        nearby = []
         for wid in self.index.candidates(*point, 500):
-            if not self.accepts(wid):
-                continue
-            metres, projected, pos = self.p.projection(self.p.raw(wid), point)
-            if metres <= 500 and (best is None or (metres, wid) < best[:2]):
-                best = metres, wid, pos, projected
-        if best is None:
+            if self.accepts(wid):
+                metres, projected, pos = self.p.projection(self.p.raw(wid), point)
+                if metres <= 500:
+                    nearby.append((metres, wid, pos, projected))
+        if not nearby:
             raise QueryError('no_track', f"{station['name']} 周围 500 米内没有符合约束的轨道。")
-        metres, wid, pos, projected = best
-        station.update(way_id=wid, offset_m=round(metres, 1))
+        nearby.sort()
+        best, first, *_ = nearby[0]
         if not self.mode:
-            self.mode = self.p.metadata[wid]['tags'].get('railway')
+            self.mode = self.p.metadata[first]['tags'].get('railway')
+        # 精确落在轨道上的站点及明确的停靠点不移动。
+        count = 4 if alternatives and best > 0.01 and not station.get('stop') else 1
+        options = {}
+        for metres, wid, pos, projected in nearby:
+            if len(options) >= count or metres > best + 25:
+                break
+            if self.accepts(wid):
+                vertex = self.anchor(wid, pos, projected)
+                options.setdefault(vertex, (metres, wid, vertex))
+        return list(options.values())
+
+    def anchor(self, wid, pos, projected):
         if abs(pos - round(pos)) < 1e-9:
             node = self.p.ways[wid][round(pos)]
             self.anchors.add(node)
@@ -170,16 +189,42 @@ class LegGraph:
                 if direction not in ('yes', '1', 'true'):
                     self.edges[v].append((u, metres, wid, b, a))
 
-    def shortest(self, start, goal):
+    def connect(self, starts, ends, limit):
+        def priority(pair):
+            a, b = pair
+            name = self.p.metadata[a[1]]['tags'].get('name')
+            same = name and name == self.p.metadata[b[1]]['tags'].get('name')
+            return not same, a[0] + b[0]
+
+        # 最近组合优先。失败才尝试同名轨道及偏移较小的其他组合。
+        pairs = itertools.product(starts, ends)
+        first = next(pairs)
+        failure = None
+        for a, b in [first, *sorted(pairs, key=priority)]:
+            if failure and a[2] == b[2]:
+                continue
+            try:
+                return self.shortest(a[2], b[2], limit), a, b
+            except QueryError as error:
+                if error.code not in ('no_path', 'detour_limit'):
+                    raise
+                if failure is None or error.code == 'detour_limit':
+                    failure = error.with_traceback(None)
+        raise failure
+
+    def shortest(self, start, goal, limit):
         if start == goal:
             raise QueryError('same_point', '相邻站点投影重合，请核对站点与线路。')
         serial = itertools.count()
         queue = [(0, next(serial), 0, start)]
         costs, previous = {start: 0}, {}
         while queue:
-            _, _, cost, u = heapq.heappop(queue)
+            estimate, _, cost, u = heapq.heappop(queue)
             if cost != costs[u]:
                 continue
+            if estimate > limit:
+                raise QueryError('detour_limit', '在绕行上限内未找到路径，请指定线路或途经站。',
+                                 limit_m=round(limit, 1))
             if u == goal:
                 break
             if len(costs) > 500000:
