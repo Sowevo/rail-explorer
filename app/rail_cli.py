@@ -57,6 +57,13 @@ def parser():
             p.add_argument('--lang', help='首选显示语言，如 en、ja、zh-Hant。搜索始终匹配所有已收录名称')
         return p
 
+    preview = commands.add_parser('preview', help='从 KML 和 OpenStreetMap 底图生成 PNG，无需铁路数据库')
+    preview.add_argument('file', type=Path)
+    preview.add_argument('-o', '--output', type=Path, required=True, help='新的 PNG 文件')
+    preview.add_argument('--offline', action='store_true', default=argparse.SUPPRESS, help='离线模式不支持 PNG 预览')
+    preview.add_argument('--size', help='输出像素 宽x高，默认按轨迹自动选择')
+    preview.add_argument('--json', action='store_true')
+
     index = command('index', '用本地 PBF、URL 或地区最新数据建立索引')
     index.add_argument('source', nargs='?', help='省略时按 --region 下载中国或日本最新 PBF')
     command('info', '读取本地索引版本')
@@ -91,6 +98,8 @@ def parser():
     build = command('build', '读取多段行程 JSON')
     build.add_argument('file', help='JSON 文件路径或 -（标准输入）')
     for p in (route, build):
+        p.add_argument('--preview', type=Path, help='同时生成 PNG，将按可见范围请求 OpenStreetMap 瓦片')
+        p.add_argument('--size', help='预览图像素 宽x高，需搭配 --preview')
         p.add_argument('-o', '--output', type=Path, help='写入新的 .kml、.gpx 或 .geojson 文件')
     for p in (route, build, batch):
         level = p.add_mutually_exclusive_group()
@@ -145,10 +154,10 @@ def kml(legs, tracks, title):
     return xml
 
 
-def write_tracks(target, legs, tracks, title):
+def write_tracks(target, legs, tracks, title, xml=None):
     suffix = target.suffix.lower()
     if suffix == '.kml':
-        content = kml(legs, tracks, title)
+        content = xml or kml(legs, tracks, title)
     elif suffix == '.gpx':
         content = gpx(tracks, title)
     elif suffix == '.geojson':
@@ -162,7 +171,24 @@ def write_tracks(target, legs, tracks, title):
         os.link(stage, target)
 
 
+def preview_module():
+    if __package__:
+        from . import map_preview
+    else:
+        import map_preview
+    return map_preview
+
+
 def run(args):
+    if (args.command == 'preview' or getattr(args, 'preview', None)) and dm.offline(args):
+        raise QueryError('preview_offline', '离线模式不支持 PNG 预览。可去掉 --preview 单独导出轨迹。')
+    if args.command == 'preview':
+        renderer = preview_module()
+        with args.file.open('rb') as stream:
+            raw = stream.read(renderer.MAX_BYTES + 1).decode('utf-8-sig')
+        return renderer.render(raw, args.output, args.size)
+    if getattr(args, 'size', None) and not args.preview:
+        raise ValueError('--size 需要搭配 --preview。')
     if args.command == 'data':
         return dm.manage(args)
     spec = specification(args)
@@ -252,11 +278,13 @@ def batch_queries(stream, args, store, result):
 def journey(args, store, result, spec):
     start = time.perf_counter()
     output = getattr(args, 'output', None)
+    preview = getattr(args, 'preview', None)
+    want_kml = bool(preview or (output and output.suffix.lower() == '.kml'))
     network = Network(store, args.lang)
     legs, tracks = [], []
     for index, leg in enumerate(spec['legs']):
         try:
-            summary, items = network.leg(leg, with_meta=bool(output and output.suffix.lower() == '.kml'),
+            summary, items = network.leg(leg, with_meta=want_kml,
                                          diagnostics=args.diagnostics)
         except QueryError as error:
             error.details['leg'] = index + 1
@@ -265,10 +293,22 @@ def journey(args, store, result, spec):
         if not args.details:
             del summary['path']
         legs.append(summary)
-        if output:
+        if output or preview:
             tracks.extend(dict(item, leg=index) for item in items)
+    title = spec.get('title', '轨道行程')
+    xml = kml(legs, tracks, title) if preview else None
     if output:
-        write_tracks(output, legs, tracks, spec.get('title', '轨道行程'))
+        write_tracks(output, legs, tracks, title, xml)
+    if preview:
+        names = {row.get('display_name') or row['name'] for leg in legs for row in leg['lines']}
+        caption = names.pop() if len(names) == 1 else None
+        try:
+            details = preview_module().render(xml, preview, args.size, caption,
+                                              sum(leg['distance_m'] for leg in legs))
+        except dm.ERRORS + (ImportError, ElementTree.ParseError) as error:
+            raise QueryError('preview_failed', f'PNG 预览失败：{error}',
+                             output=str(output) if output else None) from error
+        result = dict(result, preview=details)
     warnings = ['基于 OSM 轨道和站点偏移推算，未核实车次、站台或调度。']
     for i, leg in enumerate(legs, 1):
         if leg['checks']['alerts']:

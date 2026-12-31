@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 import osmium
@@ -253,6 +254,30 @@ class RailCliTests(unittest.TestCase):
         original = file.read_bytes()
         self.invoke('build', '-', '-o', 'multi.kml', spec=spec, ok=False)
         self.assertEqual(file.read_bytes(), original)
+
+    @unittest.skipUnless(HAS_JS, '完整 CLI 测试需 pip install .')
+    def test_png_and_export_share_tracks(self):
+        from PIL import Image
+        sys.path.insert(0, str(ROOT / 'app'))
+        from map_preview import parse_kml
+        import rail_cli
+        spec = {'legs': [{'from': '起点', 'to': '终点'}, {'from': 'n5', 'to': 'n4'}]}
+        source = self.root / 'preview.json'
+        source.write_text(json.dumps(spec))
+        kml = self.root / 'two.kml'
+        png = self.root / 'two.png'
+        parser = rail_cli.parser()
+        args = parser.parse_args(['build', str(source), '--data-dir', str(self.root / 'data'),
+                                  '-o', str(kml), '--preview', str(png), '--size', '960x720'])
+        with patch.dict(os.environ, RAIL_OFFLINE='0'), patch('map_preview.tile', return_value=Image.new('RGB', (256, 256))):
+            data = rail_cli.run(args)
+            self.assertEqual(data['preview']['segments'], 2)
+            self.assertEqual(len(parse_kml(kml.read_text(encoding='utf-8'))), 2)
+            with Image.open(png) as im:
+                self.assertEqual(im.size, (960, 720))
+            args = parser.parse_args(['route', '--from', '起点', '--to', '终点',
+                                      '--data-dir', str(self.root / 'data'), '--preview', str(self.root / 'single.png')])
+            self.assertIsNone(rail_cli.run(args)['output'])
 
     @unittest.skipUnless(HAS_JS and shutil.which('node'), '需要 CLI 依赖和 Node 对比网页输出')
     def test_web_export_parity(self):

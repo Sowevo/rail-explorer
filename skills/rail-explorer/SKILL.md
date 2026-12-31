@@ -1,6 +1,6 @@
 ---
 name: rail-explorer
-description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，混用车站和 WGS84 坐标指定起终点及途经点，推算火车、地铁、轻轨或单轨行程，分段导出 KML、GPX 或 GeoJSON。适用于补录旅行轨迹、世界迷雾和检查铁路连通性。
+description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，混用车站和 WGS84 坐标指定起终点及途经点，推算火车、地铁、轻轨或单轨行程，分段导出 KML、GPX 或 GeoJSON，按需生成在线地图 PNG 预览。适用于补录旅行轨迹、世界迷雾和检查铁路连通性。
 ---
 
 # 铁路轨迹补录
@@ -70,3 +70,9 @@ description: 使用本地 Rail Explorer CLI 查找 OSM 铁路车站与线路，�
 - 先执行 `rail build journey.json`。标准输出是 JSON，进度在标准错误。检查退出码、ok、各段 stations、offset_m、distance_m 和 warnings。核对站点是否落在预期线路，特别留意偏移较大、异常绕路和途经站原路折返。偏移惩罚不计入里程。需要排查再加 `--details` 获取 way_id 和截取位置。
 - 若为 ambiguous_station，用 candidates 的 n 或 w 前缀 ID 替换站名。ambiguous_line 时核对候选关系，把原字段中有歧义的值替换为 r 加关系 ID，保持原来的强制、偏好或排除语义。若有 nearest_way_id，表示全程联合选轨采用了其他投影。核对 way_id 对应的轨道，不能据此断言最近轨道不通。detour_limit 表示在绕行上限内未找到路径。no_track、no_path、detour_limit、search_limit 时核实方向、线路、索引范围和途经点。不要删除用户约束来强行出图，不要跨断点补直线。
 - 核实后运行 `rail build journey.json -o journey.kml`，按需替换为 .gpx 或 .geojson，输出路径必须是新文件。确认返回成功且文件存在，交付轨迹和可复现的行程 JSON，说明地图日期、推算距离、未确定之处及 © OpenStreetMap contributors（https://www.openstreetmap.org/copyright）。
+
+## 地图预览（0.2.0a11 起）
+
+- 用户希望查看轨迹图时，先用 `rail preview --help` 确认支持。已有 KML 直接执行 `rail preview journey.kml -o map.png`，无需铁路库。规划时可在 route 或 build 上追加 `--preview map.png`，同时保留 `-o journey.kml`。默认自动选横竖版，指定尺寸可用 `--size 1600x1200`。
+- 预览按需请求 OpenStreetMap 瓦片，服务商能获知大致区域。不要批量出图。离线或用户要求只在本地处理时不请求 PNG。遇到 preview_offline 时保留离线设置，只导出轨迹。若 preview_failed 的 output 有值，检查并保留已生成的轨迹。
+- 核对图中起终点、走向和换乘缺口，保留署名，把 PNG 展示给用户并附原始轨迹。全程缩略图不能验证细小的选轨差异。

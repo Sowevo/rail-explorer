@@ -25,6 +25,22 @@ rail route --from Schaan-Vaduz --via 'Forst Hilti Bahnhaltestelle' --to Nendeln 
 unset RAIL_DATA_DIR
 ```
 
+## 在线 PNG 预览（0.2.0a11 起）
+
+已有 KML 时无需铁路数据库，也无需重新寻路。输出路径必须是新文件。
+
+```sh
+rail preview journey.kml -o map.png
+rail route --region china --from 北京南 --to 上海虹桥 --line 京沪高铁 -o trip.kml --preview trip.png
+rail build journey.json --preview journey.png --size 1600x1200
+```
+
+- `route` 和 `build` 可单独使用 `--preview`，也可以与 KML、GPX、GeoJSON 输出一起使用。成功时 JSON 的 preview 返回 output、width、height、zoom、distance_m、segments。独立命令直接返回这些字段。segments 统计 LineString 数量。若底图获取失败，已导出的轨迹仍保留，响应中的 output 给出路径。
+- 自动选择横版、竖版或方图，标注起终点、里程和比例尺。可指定宽高，每边 600 到 3200 像素，长边最多为短边的 2.5 倍。中文或日文显示需要系统字体，如 Noto Sans CJK，或用 RAIL_PREVIEW_FONT 指定字体文件。无可用中文字体时使用英文标记。
+- 独立命令读取 UTF-8 KML（最多 32 MiB）中的 Placemark 和 LineString，保留各段线色，不连接换乘缺口。里程由各折线累加。支持内嵌 LineStyle 和本文件内的 Style 引用，不跟随外部链接。KML 未记录线路名时，仅显示行程名或起终点。
+- 预览需要联网。启用 `--offline` 或 `RAIL_OFFLINE=1` 时，含 PNG 请求的命令在寻路和写文件前返回 `preview_offline`，即使已有瓦片缓存。离线时去掉 `--preview` 仍可使用本地库导出轨迹。
+- 仅在请求 PNG 时按可见范围读取 [OpenStreetMap 标准瓦片](https://operations.osmfoundation.org/policies/tiles/)，不上传 KML。瓦片编号会暴露大致区域与缩放级别。正常联网模式按 HTTP 缓存策略复用瓦片。限按需单图使用，请勿批量抓取或预下载底图。保留图中 © OpenStreetMap contributors 署名。
+
 ## 预建库与自动更新（0.2.0a10 起）
 
 首次正式 program 发布后可使用 GitHub Releases 的预建库。在此之前请用已有 SQLite 或本地 PBF。无需 Docker 或 GitHub 令牌。
